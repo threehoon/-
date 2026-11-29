@@ -294,6 +294,7 @@ code {
 }
 
 .draft-status[data-state='load-error'],
+.draft-status[data-state='draft-unreadable'],
 .draft-status[data-state='save-error'],
 .draft-status[data-state='conflict'] {
   color: var(--warn);
@@ -1368,39 +1369,6 @@ code {
 
 /* ---------- 兼容性清单 ---------- */
 
-.compat {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: var(--space-1) var(--space-3);
-  flex: none;
-  padding: var(--space-1) var(--space-5);
-  border-bottom: 1px solid var(--border);
-  background: var(--bg);
-}
-
-.compat__summary {
-  font-size: var(--text-xs);
-  color: var(--warn);
-}
-
-.compat__toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-height: var(--space-8);
-  padding: 0;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: none;
-  color: var(--fg);
-  font: inherit;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.compat__toggle:hover { color: var(--accent); }
-
 .compat__list {
   display: flex;
   flex-direction: column;
@@ -1584,6 +1552,70 @@ code {
   overflow-anchor: none;
 }
 
+.draft-backup-popover,
+.draft-library-popover {
+  width: min(23rem, calc(100% - 2rem));
+  padding: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--fg);
+  box-shadow: var(--shadow-overlay);
+}
+
+.draft-backup-popover:popover-open,
+.draft-backup-popover__actions { display: flex; gap: var(--space-2); }
+.draft-backup-popover:popover-open { flex-direction: column; }
+.draft-backup-popover > h2 { font-size: var(--text-lg); }
+.draft-backup-popover > p { font-size: var(--text-sm); }
+.draft-backup-popover__status:empty { display: none; }
+.draft-backup-popover__status[data-failed='true'] { color: var(--warn); }
+
+.draft-library-popover:popover-open {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  max-block-size: min(32rem, calc(100dvh - 2rem));
+}
+.draft-library-popover__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+.draft-library-popover__header h2 { font-size: var(--text-lg); }
+.draft-library-popover > p { font-size: var(--text-sm); }
+.draft-library-popover__list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-1);
+  overflow-y: auto;
+  padding: var(--space-1);
+  list-style: none;
+}
+.draft-library-popover__list .btn {
+  width: 100%;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding-block: var(--space-2);
+  text-align: start;
+}
+.draft-library-popover__list [aria-current='true'] { background: var(--accent-soft); }
+.draft-library-popover__title {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.draft-library-popover__meta {
+  flex: none;
+  color: var(--meta);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+.draft-library-popover__empty { color: var(--muted); }
+.draft-library-popover__status:empty { display: none; }
+.draft-library-popover__status[data-failed='true'] { color: var(--warn); }
+
 .preview__mast[data-editing='false'] { display: contents; }
 
 .preview__mast[data-editing='true'] {
@@ -1677,7 +1709,7 @@ code {
 
 .publish-review__draft { flex: none; }
 
-/* 状态文案放在折叠按钮外面：按钮的可访问名保持稳定的「发布预检」。 */
+/* 状态文案放在折叠按钮外面：按钮的可访问名保持稳定。 */
 .publish-review__status {
   margin-inline-start: auto;
   min-width: 0;
@@ -1792,8 +1824,17 @@ code {
 .inspection-popover__body:focus-visible { outline-offset: -2px; }
 
 @media (pointer: coarse) {
-  .inspection-popover .btn,
-  .compat__toggle { min-height: calc(var(--space-10) + var(--space-1)); }
+  .inspection-popover .btn { min-height: calc(var(--space-10) + var(--space-1)); }
+}
+
+.publish-review__group {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.publish-review__group > h3 {
+  color: var(--fg);
+  font-size: var(--text-sm);
 }
 
 .publish-review__note { color: var(--muted); }
@@ -2817,6 +2858,16 @@ code {
 
   .topbar__state {
     margin-left: 0;
+  }
+}
+
+@media (max-width: 420px) {
+  .topbar__actions {
+    flex: 0 1 auto;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+    min-width: 0;
+    max-width: 100%;
   }
 }
 

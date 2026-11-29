@@ -6,7 +6,10 @@ import type { StudioState } from './studio-state'
 const DATABASE = 'typeset-studio'
 const STORE = 'drafts'
 const KEY = 'current'
+const ACTIVE_KEY = 'library:active'
+const SUMMARY_PREFIX = 'summary:'
 const VERSION = 1
+const MAX_INLINE_STATE_COST = 16 * 1024 * 1024
 
 const SAVED_FIELDS = [
   'markdown', 'sourceLocked', 'platform', 'revision', 'report', 'platformTemplates',
@@ -14,7 +17,7 @@ const SAVED_FIELDS = [
 ] as const satisfies readonly (keyof StudioState)[]
 
 type DraftState = Pick<StudioState, typeof SAVED_FIELDS[number]>
-interface DraftSnapshot {
+export interface DraftSnapshot {
   readonly version: typeof VERSION
   readonly state: DraftState
   readonly images: ReadonlyMap<string, Blob>
@@ -25,10 +28,18 @@ export function draftChanged(previous: StudioState, next: StudioState): boolean 
     (previous.markdown !== '' || next.markdown !== '')
 }
 
-function mapDraftImages(state: DraftState, mapUrl: (url: string) => string): DraftState {
+function mapDraftImages(state: DraftState, mapUrl: (url: string) => string, portable = false): DraftState {
   const { report } = state
-  const mapHtml = (html: string) => html.replace(/(<img\b[^>]*?\ssrc=")(blob:[^"]+)(")/gi,
-    (_, before: string, url: string, after: string) => `${before}${mapUrl(url)}${after}`)
+  const mapHtml = (html: string) => {
+    if (!portable) return html.replace(/(<img\b[^>]*?\ssrc=")(blob:[^"]+)(")/gi,
+      (_, before: string, url: string, after: string) => `${before}${mapUrl(url)}${after}`)
+    const template = document.createElement('template')
+    template.innerHTML = html
+    const images = template.content.querySelectorAll('img[src^="blob:"]')
+    if (images.length === 0) return html
+    for (const image of images) image.setAttribute('src', mapUrl(image.getAttribute('src') ?? ''))
+    return template.innerHTML
+  }
   const mapDocument = <T extends { readonly html: string }>(document: T): T => ({ ...document, html: mapHtml(document.html) })
   return {
     ...state,
@@ -70,18 +81,26 @@ const htmlTags = new Set('a b blockquote br code del div em font h1 h2 h3 h4 h5 
 const htmlAttributes = new Set('align alt class color dir face height size start style title type value width colspan rowspan rel target'.split(' '))
 const metadataAttributes = new Set('article image code align table format title'.split(' ').map((name) => `data-uma-source-${name}`))
 
-function isSafeHtml(html: string, images: ReadonlyMap<string, Blob>): boolean {
+function isSafeHtml(html: string, images: ReadonlyMap<string, Blob>, portable: boolean, inlineImages?: Set<string>): boolean {
   const template = document.createElement('template')
   template.innerHTML = html
   return [...template.content.querySelectorAll('*')].every((element) =>
     htmlTags.has(element.localName) && element.namespaceURI === 'http://www.w3.org/1999/xhtml' &&
     [...element.attributes].every(({ name, value }) => {
-      if (name === 'src') return element.localName === 'img' && (value.startsWith('blob:')
-        ? images.has(value)
-        : inspectImageSource(value).allowed && !/^blob:/i.test(value.trim()))
+      if (name === 'src') {
+        if (element.localName !== 'img') return false
+        if (value.startsWith('blob:')) return images.has(value)
+        if (portable && /^data:/i.test(value.trim())) {
+          if (!/^data:image\/(?:png|jpeg|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon);base64,[a-z0-9+/]+={0,2}$/i.test(value)) return false
+          inlineImages?.add(value)
+        }
+        return inspectImageSource(value).allowed && !/^blob:/i.test(value.trim())
+      }
       if (name === 'href') return element.localName === 'a' && inspectUrl(value).allowed
       // App formatting uses inline declarations and gradients, not resource-loading CSS.
-      if (name === 'style') return !/\\|\/\*|(?:url|image-set|image|expression|attr|var)\s*\(/i.test(value)
+      if (name === 'style') return !/\\|\/\*|(?:url|image-set|image|expression|attr|var)\s*\(/i.test(value) &&
+        (!portable || (element instanceof HTMLElement && Array.from(element.style).every((property) =>
+          /^(?:background(?:-color|-image)?|border(?:-[a-z]+)*|box-(?:sizing|shadow)|color|display|font(?:-[a-z]+)*|(?:min-|max-)?(?:width|height)|letter-spacing|line-height|list-style-(?:type|position)|(?:margin|padding)(?:-[a-z]+)?|overflow(?:-[xy]|-wrap)?|text-(?:align|decoration(?:-line|-color|-style|-thickness)?|indent|shadow|transform|underline-offset)|vertical-align|white-space|word-(?:break|spacing|wrap))$/u.test(property))))
       return htmlAttributes.has(name) || metadataAttributes.has(name)
     }))
 }
@@ -103,16 +122,17 @@ const warnings = (value: unknown): boolean => Array.isArray(value) && value.ever
 const platformRecord = (value: unknown, valid: (entry: unknown, id: string) => boolean): boolean =>
   record(value) && Object.entries(value).every(([id, entry]) => platform(id) && valid(entry, id))
 
-function isSnapshot(value: unknown): value is DraftSnapshot {
+export function isSnapshot(value: unknown, portable = false, inlineImages?: Set<string>): value is DraftSnapshot {
   if (!record(value) || value.version !== VERSION || !record(value.state) || !(value.images instanceof Map)) return false
   const { state, images } = value
   if (![...images].every(([url, blob]: [unknown, unknown]) => text(url) && url.startsWith('blob:') && blob instanceof Blob)) return false
-  const html = (value: unknown): value is string => text(value) && isSafeHtml(value, images)
+  const html = (value: unknown): value is string => text(value) && isSafeHtml(value, images, portable, inlineImages)
   const baseline = (value: unknown): boolean => record(value) && html(value.html) && warnings(value.warnings)
   const rendered = (value: unknown, id: string): boolean => record(value) && value.platform === id &&
     nullableText(value.title) && text(value.plainText) && stats(value.stats) && baseline(value)
   const { report } = state
-  return text(state.markdown) && typeof state.sourceLocked === 'boolean' && platform(state.platform) &&
+  return (!portable || Object.keys(state).every((key) => SAVED_FIELDS.some((field) => field === key))) &&
+    text(state.markdown) && typeof state.sourceLocked === 'boolean' && platform(state.platform) &&
     number(state.revision) && platformRecord(state.titleOverrides, text) &&
     platformRecord(state.platformTemplates, (value) => WECHAT_TEMPLATES.some(({ id }) => id === value)) &&
     platformRecord(state.bodyPatches, (value) => record(value) && html(value.html) && text(value.plainText) &&
@@ -123,8 +143,9 @@ function isSnapshot(value: unknown): value is DraftSnapshot {
     Object.values(state.boundAssets).every((url) => text(url) && images.has(url)) &&
     (report === null || (record(report) && nullableText(report.title) && nullableText(report.parseError) &&
       (report.typesetAt === null || number(report.typesetAt)) && stats(report.stats) && number(report.durationMs) &&
-      Array.isArray(report.results) && report.results.every((entry: unknown) => {
+      Array.isArray(report.results) && (!portable || report.results.length <= PLATFORM_IDS.length) && report.results.every((entry: unknown, index: number, entries: unknown[]) => {
         if (!record(entry) || !platform(entry.platform) || !record(entry.outcome)) return false
+        if (portable && entries.slice(0, index).some((other) => record(other) && other.platform === entry.platform)) return false
         if (entry.outcome.ok === true) return rendered(entry.outcome.document, entry.platform)
         const { failure } = entry.outcome
         return entry.outcome.ok === false && record(failure) && failure.platform === entry.platform &&
@@ -134,7 +155,7 @@ function isSnapshot(value: unknown): value is DraftSnapshot {
 
 export class DraftConflict extends Error {}
 
-export function restoreDraft(snapshot: DraftSnapshot, initial: StudioState, ownedImages: Map<string, Blob>): StudioState {
+export function restoreDraft(snapshot: DraftSnapshot, initial: StudioState, ownedImages: Map<string, Blob>, portable = false): StudioState {
   const urls = new Map<string, string>()
   try {
     const state = mapDraftImages(draftFields(snapshot.state), (oldUrl) => {
@@ -146,7 +167,7 @@ export function restoreDraft(snapshot: DraftSnapshot, initial: StudioState, owne
       urls.set(oldUrl, url)
       ownedImages.set(url, image)
       return url
-    })
+    }, portable)
     return { ...initial, ...state, generation: state.report ? 1 : 0 }
   } catch (error) {
     for (const url of urls.values()) {
@@ -157,10 +178,114 @@ export function restoreDraft(snapshot: DraftSnapshot, initial: StudioState, owne
   }
 }
 
+export interface DraftSummary {
+  readonly id: string
+  readonly title: string
+  readonly updatedAt: number | null
+}
+
 export interface DraftStore {
+  readonly activeId: string | null
   readonly snapshot: DraftSnapshot | null
-  save(snapshot: DraftSnapshot): Promise<void>
+  readonly initialDrafts: readonly DraftSummary[]
+  list(): Promise<readonly DraftSummary[]>
+  save(snapshot: DraftSnapshot): Promise<DraftSummary>
+  create(snapshot: DraftSnapshot): Promise<DraftSummary>
+  switchTo<T>(id: string, prepare: (snapshot: DraftSnapshot) => T): Promise<T>
   close(): void
+}
+
+function largeState(state: DraftState): boolean {
+  const pending: unknown[] = [state]
+  let cost = 0
+  while (pending.length > 0) {
+    const value = pending.pop()
+    cost += typeof value === 'string' ? value.length + 1 : 8
+    if (cost > MAX_INLINE_STATE_COST) return true
+    if (Array.isArray(value)) {
+      for (const item of value as unknown[]) pending.push(item)
+    } else if (record(value)) {
+      for (const [key, entry] of Object.entries(value)) {
+        cost += key.length
+        pending.push(entry)
+      }
+    }
+  }
+  return false
+}
+
+// IndexedDB structured clone has per-record IPC limits; a Blob is stored out of line.
+// Compress large drafts before opening the CAS transaction to reduce disk usage.
+// Keep ordinary snapshots and old records unchanged.
+async function storeLargeDraft(snapshot: DraftSnapshot) {
+  const text = new Blob([JSON.stringify(snapshot.state)])
+  const state = await new Response(text.stream().pipeThrough(new CompressionStream('gzip'))).blob()
+  return { ...snapshot, state }
+}
+
+async function readSnapshot(value: unknown): Promise<DraftSnapshot | undefined> {
+  if (record(value) && value.state instanceof Blob) {
+    const state: unknown = await new Response(value.state.stream().pipeThrough(new DecompressionStream('gzip'))).json()
+    value = { ...value, state }
+  }
+  return isSnapshot(value) ? value : undefined
+}
+
+const isDraftId = (value: unknown): value is string => text(value) && (value === KEY || /^draft:[a-f0-9]{32}$/u.test(value))
+const summaryKey = (id: string) => `${SUMMARY_PREFIX}${id}`
+
+function summarize(id: string, snapshot: DraftSnapshot, updatedAt: number | null): DraftSummary {
+  const markdown = snapshot.state.markdown.replace(/^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/u, '')
+  const firstLine = markdown.trimStart().split(/\r?\n/u, 1)[0].replace(/^#{1,6}\s+/u, '').trim()
+  const title = snapshot.state.report?.title?.trim() || firstLine || '未命名草稿'
+  return { id, title: Array.from(title.slice(0, 240)).slice(0, 100).join(''), updatedAt }
+}
+
+function isSummary(value: unknown): value is DraftSummary {
+  return record(value) && isDraftId(value.id) && text(value.title) &&
+    (value.updatedAt === null || (number(value.updatedAt) && Number.isFinite(new Date(value.updatedAt).getTime())))
+}
+
+function readRecord(db: IDBDatabase, key: string): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction(STORE, 'readonly')
+    const request = transaction.objectStore(STORE).get(key)
+    transaction.onabort = () => reject(transaction.error ?? new Error('Could not read draft'))
+    transaction.oncomplete = () => resolve(request.result as unknown)
+  })
+}
+
+async function readDraft(db: IDBDatabase, id: string) {
+  const stored = await readRecord(db, id)
+  if (id === KEY && stored === undefined) return { revision: 0, snapshot: null }
+  if (!record(stored) || !number(stored.revision)) throw new Error('Unsupported draft record')
+  const snapshot = await readSnapshot(stored.snapshot)
+  if (!snapshot) throw new Error('Unsupported draft snapshot')
+  return { revision: stored.revision, snapshot }
+}
+
+// The document, its lightweight list entry and (when needed) the active pointer commit together.
+// The legacy `current` record and revision are kept in place; there is no copy/delete migration.
+function writeDraft(db: IDBDatabase, id: string, expected: number, write: (store: IDBObjectStore) => void): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction(STORE, 'readwrite', { durability: 'strict' })
+    const store = transaction.objectStore(STORE)
+    const read = store.get(id)
+    let failure: unknown
+    transaction.onabort = () => reject(failure instanceof Error ? failure : transaction.error ?? new Error('Could not save draft'))
+    transaction.oncomplete = () => resolve()
+    read.onsuccess = () => {
+      try {
+        const current: unknown = read.result
+        const actual = current === undefined ? 0 : record(current) ? current.revision : null
+        if (actual !== expected) throw new DraftConflict('Draft changed in another tab')
+        write(store)
+      } catch (error) {
+        failure = error
+        transaction.abort()
+      }
+    }
+  })
 }
 
 export async function openDraftStore(): Promise<DraftStore> {
@@ -178,41 +303,68 @@ export async function openDraftStore(): Promise<DraftStore> {
   db.onversionchange = () => db.close()
 
   try {
-    const stored = await new Promise<unknown>((resolve, reject) => {
-      const transaction = db.transaction(STORE, 'readonly')
-      const request = transaction.objectStore(STORE).get(KEY)
-      transaction.onabort = () => reject(transaction.error ?? new Error('Could not read draft'))
-      transaction.oncomplete = () => resolve(request.result as unknown)
-    })
-    const snapshot = stored === undefined ? null : record(stored) && isSnapshot(stored.snapshot) ? stored.snapshot : undefined
-    if (snapshot === undefined || (stored !== undefined && (!record(stored) || !number(stored.revision)))) {
-      throw new Error('Unsupported draft record')
+    const selected = await readRecord(db, ACTIVE_KEY)
+    const selectedId = isDraftId(selected) ? selected : KEY
+    const loaded = await readDraft(db, selectedId).catch(() => null)
+    let active = loaded ? { id: selectedId, revision: loaded.revision } : null
+    const storedSummaries = () =>
+      new Promise<readonly DraftSummary[]>((resolve, reject) => {
+        const transaction = db.transaction(STORE, 'readonly')
+        const request = transaction.objectStore(STORE).getAll(IDBKeyRange.bound(SUMMARY_PREFIX, `${SUMMARY_PREFIX}\uffff`))
+        transaction.onabort = () => reject(transaction.error ?? new Error('Could not list drafts'))
+        transaction.oncomplete = () => resolve((request.result as unknown[]).filter(isSummary))
+      })
+    const list = async (knownLegacy?: DraftSnapshot | null) => {
+      const entries = await storedSummaries()
+      if (entries.some(({ id }) => id === KEY)) return entries
+      // An older tab can write `current` without a summary, even after a new draft was selected.
+      // Never rewrite the old record or cache an unverified summary of it in the database.
+      const legacy = knownLegacy === undefined ? (await readDraft(db, KEY).catch(() => null))?.snapshot : knownLegacy
+      return legacy ? [...entries, summarize(KEY, legacy, null)] : entries
     }
-    let revision = record(stored) && number(stored.revision) ? stored.revision : 0
     return {
-      snapshot,
+      get activeId() { return active?.id ?? null },
+      snapshot: loaded?.snapshot ?? null,
+      initialDrafts: await list(selectedId === KEY ? loaded?.snapshot ?? null : undefined),
+      list: () => list(),
       close: () => db.close(),
-      save: (next) => new Promise<void>((resolve, reject) => {
-        const transaction = db.transaction(STORE, 'readwrite', { durability: 'strict' })
-        const store = transaction.objectStore(STORE)
-        const read = store.get(KEY)
-        const expected = revision
-        let failure: unknown
-        transaction.onabort = () => reject(failure instanceof Error ? failure : transaction.error ?? new Error('Could not save draft'))
-        transaction.oncomplete = () => { revision = expected + 1; resolve() }
-        read.onsuccess = () => {
-          try {
-            const current: unknown = read.result
-            const actual = current === undefined ? 0 : record(current) ? current.revision : null
-            if (actual !== expected) throw new DraftConflict('Draft changed in another tab')
-            // Keep advancing the revision even when the user intentionally clears the draft.
-            store.put({ revision: expected + 1, snapshot: next }, KEY)
-          } catch (error) {
-            failure = error
-            transaction.abort()
-          }
-        }
-      }),
+      save: async (next) => {
+        if (!active) throw new Error('No readable draft selected')
+        const { id, revision: expected } = active
+        const snapshot = largeState(next.state) ? await storeLargeDraft(next) : next
+        const summary = summarize(id, next, Date.now())
+        await writeDraft(db, id, expected, (store) => {
+          store.put({ revision: expected + 1, snapshot }, id)
+          store.put(summary, summaryKey(id))
+        })
+        active = { id, revision: expected + 1 }
+        return summary
+      },
+      create: async (next) => {
+        const random = crypto.getRandomValues(new Uint8Array(16))
+        const id = `draft:${Array.from(random, (byte) => byte.toString(16).padStart(2, '0')).join('')}`
+        const snapshot = largeState(next.state) ? await storeLargeDraft(next) : next
+        const summary = summarize(id, next, Date.now())
+        await writeDraft(db, id, 0, (store) => {
+          store.put({ revision: 1, snapshot }, id)
+          store.put(summary, summaryKey(id))
+          store.put(id, ACTIVE_KEY)
+        })
+        active = { id, revision: 1 }
+        return summary
+      },
+      switchTo: async (id, prepare) => {
+        if (!isDraftId(id)) throw new Error('Invalid draft ID')
+        const target = await readDraft(db, id)
+        if (!target.snapshot) throw new Error('Draft not found')
+        // Rehydrate first: corrupt snapshots must not become the default on the next reload.
+        const prepared = prepare(target.snapshot)
+        await writeDraft(db, id, target.revision, (store) => {
+          store.put(id, ACTIVE_KEY)
+        })
+        active = { id, revision: target.revision }
+        return prepared
+      },
     }
   } catch (error) {
     db.close()

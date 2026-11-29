@@ -169,10 +169,8 @@ export async function verifyPublishLinks({ browser, target, out }) {
         await page.getByRole('button', { name: '退出专注', exact: true }).click()
         assert(await publish.isVisible())
         assert(!(await linksNav.isVisible()))
-        const prompt = page.waitForEvent('dialog')
-        const update = page.locator('.panel--source input[accept^=".md,"]').setInputFiles({ name: '新稿.md', mimeType: 'text/markdown', buffer: Buffer.from(DRAFT) })
-        await (await prompt).accept()
-        await update
+        await page.locator('.panel--source input[accept^=".md,"]').setInputFiles({ name: '新稿.md', mimeType: 'text/markdown', buffer: Buffer.from(DRAFT) })
+        await page.getByText('已另存为新草稿，上一稿仍在草稿箱。', { exact: true }).waitFor()
         await page.locator('.status-chip[data-state="ready"]').waitFor()
         await publish.click()
         await linksNav.waitFor()

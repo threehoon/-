@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, type CSSProperties } from 'react'
 import { WorkspaceDivider } from '@/app/WorkspaceDivider'
+import { DraftBackupControl } from '@/app/DraftBackupControl'
+import { DraftLibraryControl } from '@/app/DraftLibraryControl'
 import type { CompatibilityLocation, CompatWarning, PlatformId, RenderedDocument } from '@/core/types'
 import type { StudioApi } from '@/app/use-studio'
 import { selectActiveTemplate, selectPlatformResult, selectTemplateEditConflict } from '@/app/studio-state'
@@ -10,7 +12,6 @@ import { LiveLinkControl } from '@/features/actions/LiveLinkControl'
 import { PlatformTabs } from '@/features/preview/PlatformTabs'
 import { WechatTemplatePicker } from '@/features/preview/WechatTemplatePicker'
 import { platformTabId } from '@/features/preview/panel-ids'
-import { PublishReview } from '@/features/preview/PublishReview'
 import { PreviewPanel } from '@/features/preview/PreviewPanel'
 import { currentSourceSpan } from '@/features/preview/issue-locations'
 import { SourcePanel } from '@/features/source/SourcePanel'
@@ -24,9 +25,10 @@ const DRAFT_LABELS: Readonly<Record<StudioApi['draftStatus'], string>> = {
   ready: '',
   saving: '正在保存到本机…',
   saved: '草稿已保存到本机',
-  'load-error': '无法读取本机草稿，自动保存未启用。离开前请复制备份。',
-  'save-error': '草稿未能保存。继续编辑可重试，离开前请复制备份。',
-  conflict: '另一标签页已更新草稿。本页改动未保存，请先复制备份，再刷新获取已保存的草稿。',
+  'load-error': '无法读取本机草稿，自动保存未启用。离开前请导出整稿。',
+  'draft-unreadable': '上次打开的草稿无法读取。请从草稿箱打开其他稿件，或新建草稿；原记录不会被覆盖。',
+  'save-error': '草稿未能保存。继续编辑可重试，离开前请导出整稿。',
+  conflict: '另一标签页已更新草稿。若本页有未保存的改动，请先导出整稿，再刷新。',
 }
 
 function statusLabel(api: StudioApi): string {
@@ -75,7 +77,9 @@ export function StudioApp({ api }: { readonly api: StudioApi }) {
   const { state, platform } = api
   const typesetting = state.typesetting
   const loadingDraft = api.draftStatus === 'loading'
-  const canTypeset = state.markdown.trim() !== '' && !typesetting && !loadingDraft
+  const unreadableDraft = api.draftStatus === 'draft-unreadable'
+  const workspaceBusy = loadingDraft || unreadableDraft || api.restoringBackup || api.changingDraft
+  const canTypeset = state.markdown.trim() !== '' && !typesetting && !workspaceBusy
   const failed = failedPlatformIds(api)
   const [sourceShare, setSourceShare] = useState<number | null>(null)
   const [aiSettingsOpen, setAiSettingsOpen] = useState(false)
@@ -193,7 +197,7 @@ export function StudioApp({ api }: { readonly api: StudioApi }) {
 
   return (
     <div className="studio">
-      <a className="skip-link" href="#source-markdown" hidden={focused}>
+      <a className="skip-link" href="#source-markdown" hidden={focused || unreadableDraft}>
         跳到 Markdown 原稿区
       </a>
 
@@ -220,6 +224,9 @@ export function StudioApp({ api }: { readonly api: StudioApi }) {
         </div>
 
         <div className="topbar__actions">
+          <DraftLibraryControl disabled={(api.activeDraftId === null && !unreadableDraft) || api.restoringBackup} busy={api.changingDraft || typesetting}
+            drafts={api.drafts} activeId={api.activeDraftId} onRefresh={api.refreshDrafts} onCreate={api.newDraft} onSelect={api.selectDraft} />
+          <DraftBackupControl disabled={loadingDraft || unreadableDraft || api.changingDraft} canExport={state.markdown.trim() !== ''} onExport={api.exportBackup} onRestore={api.importBackup} />
           <button className="btn btn--ghost" type="button" onClick={openAiSettings}>AI 设置</button>
           <button
             className="btn btn--primary"
@@ -240,9 +247,10 @@ export function StudioApp({ api }: { readonly api: StudioApi }) {
         </div>
       </header>
 
-      <main className="workspace" data-focus={focused} style={workspaceStyle} inert={loadingDraft} aria-busy={loadingDraft}>
+      <main className="workspace" data-focus={focused} style={workspaceStyle} inert={workspaceBusy} aria-busy={workspaceBusy}>
         <div className="workspace__source" id="workspace-source" hidden={focused}>
           <SourcePanel
+            key={api.activeDraftId}
             markdown={state.markdown}
             sourceLocked={state.sourceLocked}
             onMarkdownChange={api.setMarkdown}
@@ -318,17 +326,7 @@ export function StudioApp({ api }: { readonly api: StudioApi }) {
                   onDismissManual={api.dismissManualCopy}
                 />
               )}
-              renderPublishReview={(proofingAction, draftAction) => (
-                <PublishReview
-                  key={`${platform.id}:${state.generation}`}
-                  platform={platform}
-                  status={api.status}
-                  result={api.publishReview}
-                  failed={api.failure !== null || state.typesetFailure !== null}
-                  proofingAction={proofingAction}
-                  draftAction={draftAction}
-                />
-              )}
+              publishReview={api.publishReview}
               compatibilityWarnings={warnings}
               onLocateSource={locateSource}
               platform={platform}

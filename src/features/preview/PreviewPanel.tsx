@@ -16,8 +16,10 @@ import { Icon } from '@/components/Icon'
 import { EditableArticle, type ArticleLayout } from './EditableArticle'
 import { ArticleCheck, ProofingToolsButton } from './ArticleCheck'
 import type { DeepSeekConfig } from './deepseek-check'
-import { CompatibilityList, type LocateFeedback } from './CompatibilityList'
+import type { LocateFeedback } from './CompatibilityList'
 import { compatibilityTargets, locateRange } from './issue-locations'
+import type { PublishReviewResult } from '@/core/publish-review/review'
+import { PublishReview } from './PublishReview'
 
 const NO_WARNINGS: readonly CompatWarning[] = []
 const FOCUS_CANVAS_KEY = 'typeset-studio:focus-canvas'
@@ -98,7 +100,7 @@ export interface PreviewPanelProps {
   readonly renderActions?: (editAction: ReactNode, focusAction: ReactNode, editing: boolean, templateBlockReason: string | null) => ReactNode
   readonly compatibilityWarnings?: readonly CompatWarning[]
   readonly onLocateSource?: (location: CompatibilityLocation) => boolean
-  readonly renderPublishReview?: (proofingAction: ReactNode, draftAction: ReactNode) => ReactNode
+  readonly publishReview?: PublishReviewResult | null
   readonly onImageError?: (src: string) => void
   readonly deepSeekConfig?: DeepSeekConfig | null
   readonly aiRevision?: number
@@ -134,7 +136,7 @@ export function PreviewPanel({
   renderActions,
   compatibilityWarnings = NO_WARNINGS,
   onLocateSource,
-  renderPublishReview,
+  publishReview,
   deepSeekConfig,
   aiRevision = 0,
   onOpenAiSettings,
@@ -200,14 +202,6 @@ export function PreviewPanel({
         {renderActions?.(action, focusAction, isEditing, templateBlockReason)}
         {tools}
         <section className="preview" style={focusStyle} aria-label={`${platform.name}预览`}>
-          {document && compatibilityWarnings.length ? (
-            <CompatibilityList
-              key={`${platform.id}-${generation}`}
-              platformName={platform.name}
-              warnings={compatibilityWarnings}
-              onLocate={canCheck ? locateCompatibility : undefined}
-            />
-          ) : null}
           <div className="preview__notices">
             {isStale && report?.typesetAt ? (
               <p className="preview-banner" data-tone="quiet">
@@ -244,7 +238,19 @@ export function PreviewPanel({
                   />
                 </div>
               ) : null}
-              {renderPublishReview ? renderPublishReview(proofingAction, draftAction) : <>{proofingAction}{draftAction}</>}
+              {publishReview !== undefined ? (
+                <PublishReview
+                  key={`${platform.id}:${generation}`}
+                  platform={platform}
+                  status={status}
+                  result={publishReview}
+                  failed={Boolean(failure || typesetFailureReason)}
+                  compatibilityWarnings={document ? compatibilityWarnings : undefined}
+                  onLocateCompatibility={canCheck ? locateCompatibility : undefined}
+                  proofingAction={proofingAction}
+                  draftAction={draftAction}
+                />
+              ) : <>{proofingAction}{draftAction}</>}
             </div>
             {status === 'empty' ? (
               <div className="preview-empty">

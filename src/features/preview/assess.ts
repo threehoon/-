@@ -12,8 +12,6 @@
  * 只读 DOM，不依赖 React，方便单测与复制前的兜底重算复用。
  */
 
-import { PUBLISH_RULES } from '@/core/publish-review/policies'
-import type { PublishReviewResult } from '@/core/publish-review/review'
 import type { CompatWarning, PlatformCapabilities, WarningKind, WarningSeverity } from '@/core/types'
 
 import { parseInertArticleHtml } from './content-census'
@@ -174,14 +172,4 @@ export function reassessWarnings(
     })
   }
   return next
-}
-
-/** Reuse the current body-only policy hit, not a saved source warning or a second policy scan. */
-export function assessExternalLinkReview(review: PublishReviewResult | null): AssessedWarning[] {
-  if (review?.status !== 'reviewed') return []
-  const first = review.findings.find(({ rule, unit }) => rule === 'sohuExternalLink' && unit >= 0)
-  return first ? [{
-    id: 'sohu-external-link-live', kind: 'link', severity: 'attention', source: 'live',
-    message: '正文仍有站外链接或明文网址。', action: PUBLISH_RULES.sohuExternalLink.action, excerpt: first.excerpt,
-  }] : []
 }

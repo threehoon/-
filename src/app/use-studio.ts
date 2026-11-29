@@ -15,7 +15,7 @@ import { DEFAULT_PLATFORM_ID, PLATFORMS } from '@/platforms/registry'
 import type { StudioPorts } from './ports'
 import { readMarkdownFile } from '@/features/source/import-markdown'
 import { censusOf, parseInertArticleHtml, type ContentCensus } from '@/features/preview/content-census'
-import { assessExternalLinkReview, reassessWarnings } from '@/features/preview/assess'
+import { reassessWarnings } from '@/features/preview/assess'
 import { compatibilityTargets } from '@/features/preview/issue-locations'
 import { canRestyleProjectedBody } from '@/core/markdown/project-draft'
 import { stripArticleSourceMarkers } from '@/core/render/source-markers'
@@ -38,7 +38,8 @@ import {
 } from './studio-state'
 import type { BodyPatch, CopyKind, StudioEvent, StudioState, StudioStatus } from './studio-state'
 import { escapeHtml, reasonOf } from './text'
-import { draftChanged, restoreDraft, type DraftStore } from './draft-store'
+import { captureDraft, draftChanged, restoreDraft, type DraftStore, type DraftSummary } from './draft-store'
+import { decodeDraftBackup, downloadDraftBackup, encodeDraftBackup } from './draft-backup'
 import { useDraftPersistence, type DraftStatus } from './use-draft-persistence'
 import { configureLiveLink, followLiveLink, projectLiveBody, renderPortableBody } from './live-link'
 
@@ -54,6 +55,15 @@ export interface StudioApi {
   readonly state: StudioState
   readonly status: StudioStatus
   readonly draftStatus: DraftStatus
+  readonly restoringBackup: boolean
+  readonly changingDraft: boolean
+  readonly drafts: readonly DraftSummary[]
+  readonly activeDraftId: string | null
+  readonly refreshDrafts: () => Promise<void>
+  readonly newDraft: () => Promise<void>
+  readonly selectDraft: (id: string) => Promise<void>
+  readonly exportBackup: () => Promise<void>
+  readonly importBackup: (file: File) => Promise<boolean>
   readonly platforms: readonly PlatformDefinition[]
   readonly platform: PlatformDefinition
   readonly parsed: ParsedDocument | null
@@ -150,15 +160,21 @@ export function useStudio(ports: StudioPorts): StudioApi {
   // the last confirmed composition/input; late work must never write to a newer source.
   const stateRef = useRef(state)
   const ownedObjectUrls = useRef(new Map<string, Blob>())
+  const replacingDraft = useRef<Promise<unknown> | null>(null)
+  const [restoringBackup, setRestoringBackup] = useState(false)
+  const [changingDraft, setChangingDraft] = useState(false)
   const restore = useCallback((store: DraftStore) => {
     if (!store.snapshot) return
     const restored = restoreDraft(store.snapshot, stateRef.current, ownedObjectUrls.current)
     stateRef.current = restored
     setState(restored)
   }, [])
-  const { status: draftStatus, save } = useDraftPersistence(restore)
+  const {
+    status: draftStatus, save, replace, drafts, activeId: activeDraftId,
+    create: createDraftRecord, switchTo: switchDraftRecord, refresh: refreshDrafts,
+  } = useDraftPersistence(restore)
   const commit = useCallback((next: StudioState, previous: StudioState) => {
-    if (next === previous) return
+    if (replacingDraft.current || next === previous) return
     stateRef.current = next
     setState(next)
     if (draftChanged(previous, next)) save(next, ownedObjectUrls.current)
@@ -181,6 +197,90 @@ export function useStudio(ports: StudioPorts): StudioApi {
   const noticeTimer = useRef<number | null>(null)
   const importRequest = useRef(0)
   const copyRequest = useRef(0)
+  const backupRequest = useRef(0)
+
+  const installDraft = useCallback((next: StudioState, images: ReadonlyMap<string, Blob>) => {
+    ++importRequest.current
+    ++copyRequest.current
+    ++backupRequest.current
+    if (noticeTimer.current !== null) {
+      window.clearTimeout(noticeTimer.current)
+      noticeTimer.current = null
+    }
+    for (const [url, image] of images) ownedObjectUrls.current.set(url, image)
+    stateRef.current = next
+    setState(next)
+  }, [])
+
+  const changeDraft = useCallback(async (load: (initial: StudioState, images: Map<string, Blob>) => Promise<StudioState>) => {
+    const previous = stateRef.current
+    if (replacingDraft.current || previous.typesetting) throw new Error('当前稿件正在处理，请完成后再试。')
+    const initial = createInitialState({ platform: DEFAULT_PLATFORM_ID })
+    const images = new Map<string, Blob>()
+    setChangingDraft(true)
+    try {
+      const operation = load(initial, images)
+      replacingDraft.current = operation
+      const next = await operation
+      installDraft({ ...next, generation: previous.generation + 1 }, images)
+    } catch (error) {
+      for (const url of images.keys()) revokeObjectUrl(url)
+      throw error
+    } finally {
+      replacingDraft.current = null
+      setChangingDraft(false)
+    }
+  }, [installDraft])
+
+  const newDraft = useCallback(() => changeDraft(async (initial, images) => {
+    await createDraftRecord(captureDraft(initial, images))
+    return initial
+  }), [changeDraft, createDraftRecord])
+
+  const selectDraft = useCallback(async (id: string) => {
+    if (id !== activeDraftId) {
+      await changeDraft((initial, images) => switchDraftRecord(id, (snapshot) => restoreDraft(snapshot, initial, images)))
+    }
+  }, [activeDraftId, changeDraft, switchDraftRecord])
+
+  const exportBackup = useCallback(async () => {
+    const snapshot = stateRef.current
+    if (isEmptyDraft(snapshot)) throw new Error('还没有可备份的草稿。')
+    const backup = await encodeDraftBackup(captureDraft(snapshot, ownedObjectUrls.current))
+    downloadDraftBackup(backup)
+  }, [])
+
+  const importBackup = useCallback(async (file: File) => {
+    const request = ++backupRequest.current
+    const beforeRead = stateRef.current
+    const snapshot = await decodeDraftBackup(file)
+    const previous = stateRef.current
+    if (request !== backupRequest.current || draftChanged(beforeRead, previous) || beforeRead.generation !== previous.generation ||
+      replacingDraft.current || beforeRead.typesetting || previous.typesetting) {
+      throw new Error('读取期间稿件已变化或正在排版，请重试。')
+    }
+    if (!isEmptyDraft(previous) && !window.confirm('恢复备份会替换当前原稿、六平台成稿及本地图片。确定恢复吗？')) return false
+
+    const images = new Map<string, Blob>()
+    const next = {
+      ...restoreDraft(snapshot, createInitialState({ platform: DEFAULT_PLATFORM_ID }), images, true),
+      generation: previous.generation + 1,
+    }
+    setRestoringBackup(true)
+    try {
+      const replacement = replace(captureDraft(next, images))
+      replacingDraft.current = replacement
+      await replacement
+      installDraft(next, images)
+      return true
+    } catch (error) {
+      for (const url of images.keys()) revokeObjectUrl(url)
+      throw error
+    } finally {
+      replacingDraft.current = null
+      setRestoringBackup(false)
+    }
+  }, [installDraft, replace])
 
   useEffect(() => {
     const bound = new Set(Object.values(state.boundAssets))
@@ -248,7 +348,7 @@ export function useStudio(ports: StudioPorts): StudioApi {
 
   const runTypeset = useCallback(() => {
     const snapshot = stateRef.current
-    if (snapshot.typesetting || isEmptyDraft(snapshot)) {
+    if (replacingDraft.current || snapshot.typesetting || isEmptyDraft(snapshot)) {
       return
     }
     dispatch({ type: 'typeset/started' })
@@ -385,7 +485,7 @@ export function useStudio(ports: StudioPorts): StudioApi {
   }, [dispatch])
 
   const importFiles = useCallback(async (files: readonly File[]) => {
-    if (files.length === 0) return
+    if (files.length === 0 || draftStatus === 'draft-unreadable') return
     const request = ++importRequest.current
     if (files.length !== 1) {
       dispatch({
@@ -399,6 +499,19 @@ export function useStudio(ports: StudioPorts): StudioApi {
     const { revision, bodyPatches, titleOverrides } = stateRef.current
     const outcome = await readMarkdownFile(file)
     if (request !== importRequest.current) return
+    const replacement = replacingDraft.current
+    if (replacement) {
+      try {
+        await replacement
+      } catch {
+        if (request === importRequest.current) dispatch({
+          type: 'import/failed',
+          message: `未导入「${file.name}」：正在切换或恢复草稿。`,
+          detail: '原稿已保留。如需导入，请重新选择文件。',
+        })
+      }
+      return
+    }
     const current = stateRef.current
     if (revision !== current.revision || bodyPatches !== current.bodyPatches || titleOverrides !== current.titleOverrides) {
       dispatch({
@@ -409,21 +522,38 @@ export function useStudio(ports: StudioPorts): StudioApi {
       return
     }
     if (outcome.ok) {
-      if (!isEmptyDraft(current) && !window.confirm(`导入「${outcome.fileName}」会替换左侧原稿，并清空右侧六个平台的成稿、手动改动和原稿图片配对。是否替换？`)) return
-      if (current !== stateRef.current) return
+      const imported = { type: 'import/succeeded', markdown: outcome.markdown, fileName: outcome.fileName } as const
+      if (activeDraftId !== null) {
+        try {
+          await changeDraft(async (initial, images) => {
+            if (!isEmptyDraft(current)) {
+              const next = studioReducer(initial, imported)
+              await createDraftRecord(captureDraft(next, images))
+              return { ...next, importNotice: next.importNotice && { ...next.importNotice, detail: '已另存为新草稿，上一稿仍在草稿箱。' } }
+            }
+            const next = studioReducer(current, imported)
+            await replace(captureDraft(next, ownedObjectUrls.current), 'empty-import')
+            return next
+          })
+        } catch (error) {
+          if (request === importRequest.current) dispatch({ type: 'import/failed', message: `未导入「${file.name}」。`, detail: reasonOf(error) })
+        }
+        return
+      }
+      if (!isEmptyDraft(current)) {
+        // Without IndexedDB the workspace can still be used in single-draft mode, with explicit confirmation.
+        if (!window.confirm(`本机草稿箱不可用。导入「${outcome.fileName}」会替换当前原稿和成稿，请确认已备份。是否替换？`)) return
+        if (current !== stateRef.current) return
+      }
       if (typesetTimer.current !== null) {
         window.clearTimeout(typesetTimer.current)
         typesetTimer.current = null
       }
-      dispatch({
-        type: 'import/succeeded',
-        markdown: outcome.markdown,
-        fileName: outcome.fileName,
-      })
+      dispatch(imported)
       return
     }
     dispatch({ type: 'import/failed', message: outcome.message, detail: outcome.detail })
-  }, [dispatch])
+  }, [activeDraftId, changeDraft, createDraftRecord, dispatch, draftStatus, replace])
 
   const copy = useCallback(
     async (kind: CopyKind, previewWarnings: readonly CompatWarning[]) => {
@@ -451,7 +581,7 @@ export function useStudio(ports: StudioPorts): StudioApi {
         ]
         if (risks.length > 0) {
           const examples = [...new Set(risks.map(({ message, action }) => `${message}\n${action}`))].slice(0, 2)
-          notices.push(`${name}兼容性提示（${risks.length} 项）：\n${examples.join('\n')}\n详情与位置请查看「兼容性清单」。`)
+          notices.push(`${name}兼容性提示（${risks.length} 项）：\n${examples.join('\n')}\n详情与位置请查看「发布前总览」的兼容性清单。`)
         }
       }
       if (review.status === 'unavailable') {
@@ -462,7 +592,7 @@ export function useStudio(ports: StudioPorts): StudioApi {
           .filter(({ unit }) => kind === 'title' ? unit === -1 : unit >= 0)
           .map(({ unit, start, end }) => `${unit}:${start}:${end}`))
         if (locations.size > 0) {
-          notices.push(`当前${label}发现 ${locations.size} 项疑似风险，可能不符合${name}的发布规则。请先查看「发布预检」并核对。`)
+          notices.push(`当前${label}发现 ${locations.size} 项疑似风险，可能不符合${name}的发布规则。请先查看「发布前总览」并核对。`)
         }
       }
       if (notices.length > 0) {
@@ -511,6 +641,7 @@ export function useStudio(ports: StudioPorts): StudioApi {
   )
 
   const bindAsset = useCallback((raw: string, file: File) => {
+    if (replacingDraft.current) return
     if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
       dispatch({
         type: 'assets/failed',
@@ -596,6 +727,15 @@ export function useStudio(ports: StudioPorts): StudioApi {
     state,
     status: selectStatus(state),
     draftStatus,
+    restoringBackup,
+    changingDraft,
+    drafts,
+    activeDraftId,
+    refreshDrafts,
+    newDraft,
+    selectDraft,
+    exportBackup,
+    importBackup,
     platforms: PLATFORMS,
     platform,
     parsed: parsed.document,
@@ -604,7 +744,7 @@ export function useStudio(ports: StudioPorts): StudioApi {
     titleCandidate,
     imageSources,
     remoteImages,
-    warnings: [...warnings, ...assessExternalLinkReview(publishReview)],
+    warnings,
     publishReview,
     contentBaseline: sharedCopyBlockReason === null && state.typesetFailure === null ? contentBaseline : null,
     document,

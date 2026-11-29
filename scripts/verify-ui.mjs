@@ -81,6 +81,7 @@ async function verifyWorkbench() {
   const waitTypeset = () => page.locator('.status-chip[data-state="typeset"]').waitFor()
 
   await page.goto(target.href)
+  await page.locator('.workspace[aria-busy="false"]').waitFor()
   if (editorOnly) {
     const evidence = await verifyEditorExperience({ page, context, source, trigger, copyBody, shot, png })
     assert.deepEqual(unexpectedRequests, [], '访问了非测试站点')
@@ -133,11 +134,16 @@ async function verifyWorkbench() {
   await page.getByText(/读取期间稿件有改动/).waitFor()
   assert.equal(await source.inputValue(), '# 读取期间刚改的稿件')
   await importMarkdown('慢读-先选.md', Buffer.from('# 先选的旧稿'))
-  const replacementDialog = page.waitForEvent('dialog')
-  const replacement = importMarkdown('复杂样稿.md', Buffer.from(markdown))
-  await (await replacementDialog).accept()
-  await replacement
-  await page.getByText(/已导入 复杂样稿/).waitFor()
+  const importDialogs = []
+  const onImportDialog = async (dialog) => { importDialogs.push(dialog.message()); await dialog.dismiss() }
+  page.on('dialog', onImportDialog)
+  try {
+    await importMarkdown('复杂样稿.md', Buffer.from(markdown))
+    await page.getByText(/已导入 复杂样稿/).waitFor()
+    assert.deepEqual(importDialogs, [], '导入新文件不再要求确认替换旧稿')
+  } finally {
+    page.off('dialog', onImportDialog)
+  }
   await page.evaluate(() => window.finishImport())
   assert.equal(await source.inputValue(), markdown)
   await page.getByRole('button', { name: '关闭导入提示' }).click()
@@ -147,15 +153,21 @@ async function verifyWorkbench() {
   const article = page.locator('.article')
   await article.getByRole('img', { name: '可加载' }).waitFor()
   await page.waitForFunction(() => [...document.querySelectorAll('.article img')].some((img) => img.alt === '可加载' && img.naturalWidth > 0))
-  await page.locator('.compat__toggle').click()
+  const review = page.getByRole('button', { name: '发布前总览', exact: true })
+  const reviewDetails = page.locator('#publish-review-details')
+  assert.equal(await reviewDetails.isVisible(), false, '缺图不应自动打开总览')
+  await review.click()
   await page.getByText(/预览图片「失效外链」加载失败/).waitFor()
-  assert.match(await page.locator('.compat').innerText(), /missing\.png/)
-  assert.match(await page.locator('.compat').innerText(), /images\/local\.png/)
+  assert.match(await page.locator('.publish-review__status').innerText(), /项需处理/u)
+  assert.doesNotMatch(await page.locator('.publish-review__status').innerText(), /未发现疑似风险/u)
+  assert.match(await reviewDetails.getByRole('region', { name: '必须处理' }).innerText(), /失效外链/u)
+  assert.match(await reviewDetails.innerText(), /missing\.png/)
+  assert.match(await reviewDetails.innerText(), /images\/local\.png/)
   assert(await page.getByRole('tab', { name: /公众号/, selected: true }).count())
   assert.equal(await article.getByText('浏览器验收样稿', { exact: true }).count(), 0)
   await shot('02-images-1440')
   await page.getByRole('button', { name: /^定位 .*预览图片「失效外链」加载失败/u }).click()
-  await page.locator('.compat [popover]').waitFor({ state: 'hidden' })
+  await reviewDetails.waitFor({ state: 'hidden' })
   assert(await article.locator('img[alt="失效外链"]').evaluate((image) => {
     const target = image.getBoundingClientRect()
     const viewport = image.closest('.preview__scroll').getBoundingClientRect()
@@ -176,8 +188,8 @@ async function verifyWorkbench() {
     assert.equal(await source.inputValue(), markdown)
   }
   await tabs.nth(3).click()
-  await page.locator('.compat__toggle').click()
-  assert.match(await page.locator('.compat').innerText(), /表格/)
+  await review.click()
+  assert.match(await reviewDetails.innerText(), /表格/)
   await shot('03-baijiahao-1440')
 
   await tabs.first().click()
@@ -249,7 +261,7 @@ async function verifyWorkbench() {
   await page.waitForFunction(() => typeof window.finishCopy === 'function')
   await page.getByRole('button', { name: /取消配对/u }).click()
   await page.locator('.status-chip[data-state="stale"]').waitFor()
-  await page.getByText(/结果已过期，请重新排版/u).waitFor()
+  await page.getByText('结果已过期，请重新排版', { exact: true }).waitFor()
   assert(await page.getByRole('button', { name: '一键检测', exact: true }).isDisabled())
   await page.evaluate(() => window.finishCopy())
   assert(await copyBody.isDisabled())

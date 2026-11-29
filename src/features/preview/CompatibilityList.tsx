@@ -1,8 +1,6 @@
-import { useId, useRef, useState } from 'react'
+import { useState } from 'react'
 import type { CompatWarning, WarningSeverity } from '@/core/types'
-import { Icon } from '@/components/Icon'
 import { clipExcerpt } from '@/app/text'
-import { InspectionPopover } from './InspectionPopover'
 
 const SEVERITY_LABEL: Record<WarningSeverity, string> = {
   blocker: '必须处理',
@@ -11,10 +9,10 @@ const SEVERITY_LABEL: Record<WarningSeverity, string> = {
 }
 
 export interface CompatibilityListProps {
-  readonly platformName: string
   readonly warnings: readonly CompatWarning[]
   /** 定位结果：命中原文、只落到段落、或找不到；界面按三种情况给出不同反馈。 */
   readonly onLocate?: (warning: CompatWarning) => LocateFeedback
+  readonly onLocated: () => void
 }
 
 export interface LocateFeedback {
@@ -28,35 +26,16 @@ const LOCATE_NOTICE: Record<LocateFeedback['status'], string | null> = {
   unavailable: '当前无法可靠定位，请按原文片段查找。',
 }
 
-/**
- * 复制按钮旁保留风险摘要，详情只在主动打开侧栏后显示。
- * blocker 前置实心标记，并同时写出文字等级，不靠颜色单独传达。
- */
 export function CompatibilityList({
-  platformName,
   warnings,
   onLocate,
+  onLocated,
 }: CompatibilityListProps) {
-  const id = useId()
-  const panel = useRef<HTMLElement>(null)
   const [notice, setNotice] = useState<{ id: string; text: string } | null>(null)
-  const blockers = warnings.filter((warning) => warning.severity === 'blocker').length
-  const rest = warnings.length - blockers
-  const summary = blockers > 0
-    ? rest > 0
-      ? `${blockers} 项需处理，另有 ${rest} 项提示`
-      : `${blockers} 项需处理`
-    : `${warnings.length} 项兼容性提示`
+  if (warnings.length === 0) return null
 
   return (
-    <section className="compat" aria-label={`${platformName}兼容性检查`}>
-      <button className="compat__toggle" type="button" popoverTarget={id} aria-describedby={`${id}-summary`}>
-        <Icon name="alert" />
-        {platformName}兼容性
-      </button>
-      <p className="compat__summary" id={`${id}-summary`}>{summary}</p>
-      <InspectionPopover id={id} heading={`${platformName}兼容性清单`} panelRef={panel}>
-        <ul className="compat__list">
+        <ul className="compat__list" aria-label="兼容性清单">
           {warnings.map((warning) => (
             <li
               key={warning.id}
@@ -77,7 +56,7 @@ export function CompatibilityList({
                     aria-label={`定位 ${warning.message}`}
                     onClick={() => {
                       const feedback = onLocate(warning)
-                      if (feedback.status === 'located') panel.current?.hidePopover?.()
+                      if (feedback.status === 'located') onLocated()
                       const text = feedback.message ?? LOCATE_NOTICE[feedback.status]
                       setNotice(text ? { id: warning.id, text } : null)
                     }}
@@ -100,7 +79,5 @@ export function CompatibilityList({
             </li>
           ))}
         </ul>
-      </InspectionPopover>
-    </section>
   )
 }

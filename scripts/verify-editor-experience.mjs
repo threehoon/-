@@ -445,6 +445,7 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
       assert(leftEdge.right > normal.right && leftEdge.paper >= normal.paper, `${width}px 向左拖未拓宽成稿栏，或意外缩窄了画布`)
       assert.equal((await selection()).text, '乙丙', `${width}px 拖动丢失选区`)
       assert(await tools.evaluate((el) => [...el.querySelectorAll('button')].every((button) => {
+        if (!button.getClientRects().length) return true
         const area = el.getBoundingClientRect()
         const box = button.getBoundingClientRect()
         return box.left >= area.left - 1 && box.right <= area.right + 1
@@ -499,11 +500,11 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
     await selectRenderedWord(editor.getByText(/单元/).first(), '单元')
     await page.keyboard.insertText('改动')
     await page.locator('#article-patch-status').filter({ hasText: /已修改成稿/ }).waitFor()
-    const compatibility = page.getByRole('button', { name: '百家号兼容性', exact: true })
+    const compatibility = page.getByRole('button', { name: '发布前总览', exact: true })
     await compatibility.press('Enter')
     const crowdedLayout = await scroll.evaluate((el) => {
       const rect = el.getBoundingClientRect()
-      const list = document.querySelector('.compat .inspection-popover__body')
+      const list = document.querySelector('#publish-review-details .inspection-popover__body')
       return {
         visibleBodyPx: Math.min(rect.bottom, window.innerHeight) - Math.max(rect.top, 0),
         listScrolls: list.scrollHeight > list.clientHeight,
@@ -672,7 +673,7 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
       '转发后领取资料。',
     ].join('\n\n')
     const proofing = page.getByRole('button', { name: '校对工具', exact: true })
-    const review = page.getByRole('region', { name: '发布预检', exact: true })
+    const review = page.getByRole('region', { name: '发布前总览', exact: true })
     const firstParagraph = article.getByText(/^第一段正文：/u)
     const measure = () => firstParagraph.evaluate((element) => {
       const viewport = element.closest('.preview__scroll').getBoundingClientRect()
@@ -694,7 +695,8 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
 
     assert(reading.viewportBottom - reading.paragraphBottom >= 120, '只读预览应完整显示导语后的第一段，并给后续正文留出空间')
     assert(editing.viewportBottom - editing.paragraphBottom >= 180, '分栏编辑应在导语后的第一段以下保留足够的正文空间')
-    assert(await review.getByText('发现 1 项疑似风险').isVisible(), '预检风险摘要仍需可见')
+    assert(await review.locator('.publish-review__status').isVisible(), '预检风险摘要仍需可见')
+    assert.equal(await review.locator('.publish-review__status').textContent(), '发现 1 项疑似风险')
     assert.equal(await review.getByRole('button', { name: '校对工具', exact: true }).count(), 1, '读稿时预检和校对不再分占两行')
     await proofing.click()
     const details = page.getByRole('region', { name: '内容检查详情' })
@@ -732,7 +734,7 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
       '## 一、口播定稿',
       ...Array(30).fill('你有没有试过，把公司的问题发给 AI？它三秒钟给你一份方案。结构完整，逻辑通顺，还带实施步骤和风险提示。可你知道——落实不下去。'),
     ].join('\n\n')
-    const compatibility = page.getByRole('region', { name: '微信公众号兼容性' })
+    const compatibility = page.locator('.compat__list')
     const topbar = page.locator('.topbar')
     const note = page.locator('.capability-note')
     const measureEditor = () => editor.evaluate((el) => {
@@ -790,7 +792,7 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
     const height = controls.getByRole('slider', { name: '画布高度' })
     const zoom = controls.getByRole('slider', { name: '正文显示比例' })
     const reset = controls.getByRole('button', { name: '恢复默认' })
-    const summary = page.getByRole('button', { name: '发布预检', exact: true })
+    const summary = page.getByRole('button', { name: '发布前总览', exact: true })
     const prefsKey = 'typeset-studio:focus-canvas'
     const canvasDimensions = async () => ({
       width: (await canvas.boundingBox()).width,
@@ -866,7 +868,7 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
     await render('# 工厂交接记录\n\n正文先核对交接记录。\n\n转发后领取资料。')
     await openFocus.click()
     await scroll.evaluate((el) => { el.scrollTop = 0 })
-    const preflight = page.getByRole('region', { name: '发布预检详情' })
+    const preflight = page.getByRole('region', { name: '发布前总览详情' })
     assert.equal(await preflight.isVisible(), false)
     assert.match(await page.locator('.publish-review__status').innerText(), /发现 1 项疑似风险/u)
     const before = await canvasDimensions()

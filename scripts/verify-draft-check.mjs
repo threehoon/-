@@ -175,6 +175,7 @@ export async function verifyDraftCheck({ browser, target, png }) {
     const page = await context.newPage()
     page.setDefaultTimeout(5000)
     await page.goto(target.href)
+    await page.locator('.workspace[aria-busy="false"]').waitFor()
     const source = page.locator('#source-markdown')
     const article = page.locator('#platform-article')
     const check = page.getByRole('button', { name: '校对工具', exact: true })
@@ -282,15 +283,17 @@ export async function verifyDraftCheck({ browser, target, png }) {
     await page.getByText(/只接收 Markdown 或 TXT/u).waitFor()
     await drop(source, [text('一.md', '第一份'), text('二.md', '第二份')])
     await page.getByText('一次只能导入一份稿件。', { exact: true }).waitFor()
-    for (const accept of [false, true]) {
-      const prompt = page.waitForEvent('dialog')
-      const replacement = drop(source, [text('替换.md', accept ? draft.replaceAll('\n', '\r\n') : '被取消的稿件')])
-      const dialog = await prompt
-      assert.match(dialog.message(), /会替换左侧原稿.*右侧六个平台/u)
-      if (accept) await dialog.accept()
-      else await dialog.dismiss()
-      await replacement
+    assert.equal(await source.inputValue(), draft, '无效文件和多文件拖放不改变当前草稿')
+    const importDialogs = []
+    const onImportDialog = async (dialog) => { importDialogs.push(dialog.message()); await dialog.dismiss() }
+    page.on('dialog', onImportDialog)
+    try {
+      await drop(source, [text('新版.md', draft.replaceAll('\n', '\r\n'))])
+      await page.getByText(/已导入 新版/u).waitFor()
       assert.equal(await source.inputValue(), draft)
+      assert.deepEqual(importDialogs, [], '新文件自动另建草稿，无覆盖确认')
+    } finally {
+      page.off('dialog', onImportDialog)
     }
 
     await typeset()
@@ -365,13 +368,13 @@ export async function verifyDraftCheck({ browser, target, png }) {
     await settings.waitFor({ state: 'hidden' })
     assert.equal(await page.evaluate(() => localStorage.getItem('typeset-studio:deepseek-config:v1') === null), true)
     await page.getByRole('tab', { name: /^百家/ }).click()
-    const compatibility = page.locator('.compat')
-    await compatibility.getByRole('button', { name: '百家号兼容性', exact: true }).click()
+    const compatibility = page.locator('#publish-review-details')
+    await page.getByRole('button', { name: '发布前总览', exact: true }).click()
     await compatibility.getByRole('button', { name: /定位.*表格已按原行序/u }).click()
-    await compatibility.locator('[popover]').waitFor({ state: 'hidden' })
+    await compatibility.waitFor({ state: 'hidden' })
     const marks = (name) => page.evaluate((name) => [...CSS.highlights.get(name) ?? []].map(String), name)
     assert((await marks('studio-compat-issue')).some((range) => /列名称：零件.*数量：1/u.test(range)))
-    const alreadyDegraded = compatibility.locator('li').filter({ hasText: '操作说明' })
+    const alreadyDegraded = compatibility.locator('.compat__item').filter({ hasText: '操作说明' })
     assert.match(await alreadyDegraded.textContent(), /重新排版确认/u)
     // 百家号成稿没有 <a>，不能把源稿快照伪装成实时定位；在保留外链的平台验证实际结构差异。
     await page.getByRole('tab', { name: /^搜狐/ }).click()
@@ -632,10 +635,7 @@ export async function verifyDraftCheck({ browser, target, png }) {
     assert.equal(await findings.count(), 0)
     replyKind = 'normal'
     const isolationDraft = '# 平台独立验收\n\n请访问[网站链接](https://example.test/site)。\n\n故意整段删掉的原文。\n\n这里是完全不同的相邻段。'
-    const importPrompt = page.waitForEvent('dialog')
-    const importNew = drop(source, [text('平台独立验收.md', isolationDraft)])
-    await (await importPrompt).accept()
-    await importNew
+    await drop(source, [text('平台独立验收.md', isolationDraft)])
     await page.getByText(/已导入 平台独立验收/u).waitFor()
     await typeset()
     const sohu = page.getByRole('tab', { name: /^搜狐/ })
@@ -646,8 +646,8 @@ export async function verifyDraftCheck({ browser, target, png }) {
       document.querySelector('#platform-article').dispatchEvent(new InputEvent('input', { bubbles: true }))
     })
     await sohu.click()
-    await page.getByRole('button', { name: '搜狐号兼容性', exact: true }).click()
-    const sohuLink = page.locator('.compat__message').filter({ hasText: '正文仍有站外链接或明文网址' })
+    await page.getByRole('button', { name: '发布前总览', exact: true }).click()
+    const sohuLink = page.locator('.publish-review__finding-title').filter({ hasText: '搜狐号：正文或标题含站外网址' })
     await sohuLink.waitFor()
     await edit.click()
     await remove(article.getByRole('link', { name: '网站链接' }))
@@ -678,10 +678,7 @@ export async function verifyDraftCheck({ browser, target, png }) {
 
     // Deleting the last paragraph keeps the editor active and leaves the original untouched.
     const lastDraft = '# 空稿编辑测试\n\n最后一段。'
-    const lastPrompt = page.waitForEvent('dialog')
-    const lastImport = drop(source, [text('最后一段.md', lastDraft)])
-    await (await lastPrompt).accept()
-    await lastImport
+    await drop(source, [text('最后一段.md', lastDraft)])
     await page.getByText(/已导入 最后一段/u).waitFor()
     await typeset()
     await edit.click()
@@ -692,7 +689,7 @@ export async function verifyDraftCheck({ browser, target, png }) {
     assert(await page.getByRole('button', { name: '完成编辑', exact: true }).isVisible())
 
     assert.deepEqual(externalRequests, [], '除模拟的 DeepSeek 官方地址外，校对和拖放没有额外请求')
-    return ['稿件拖入与替换确认', '校对工具手动发起请求、定位栏直达已有结果', '校对红线与重复词定位', '长文、窄屏和专注模式的持续 AI 定位、键盘导航', '改标题、改正文和删段后的建议保留与重新定位', '兼容来源标识、外链与段落差异定位', '剪贴板隔离', '图片拖放与重新排版', '搜狐删除外链、百家号删保护段、平台隔离和缺段']
+    return ['稿件拖入与新稿隔离', '校对工具手动发起请求、定位栏直达已有结果', '校对红线与重复词定位', '长文、窄屏和专注模式的持续 AI 定位、键盘导航', '改标题、改正文和删段后的建议保留与重新定位', '兼容来源标识、外链与段落差异定位', '剪贴板隔离', '图片拖放与重新排版', '搜狐删除外链、百家号删保护段、平台隔离和缺段']
   } finally {
     await context.close()
   }

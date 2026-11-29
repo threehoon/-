@@ -2,7 +2,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { PlatformDefinition } from '@/core/types'
+import type { CompatWarning, PlatformDefinition } from '@/core/types'
 import type { PublishReviewResult } from '@/core/publish-review/review'
 import { reviewPublishDocument } from '@/core/publish-review/review'
 import type { StudioStatus } from '@/app/studio-state'
@@ -38,9 +38,9 @@ function resultOf(html: string): PublishReviewResult {
   return reviewPublishDocument({ platform: 'wechat', title: null, html, plainText: '', warnings: [], stats: { blocks: 0, characters: 0 } })
 }
 
-function render(result: PublishReviewResult | null, status: StudioStatus = 'typeset') {
+function render(result: PublishReviewResult | null, status: StudioStatus = 'typeset', warnings: readonly CompatWarning[] = []) {
   act(() => {
-    root.render(<PublishReview platform={PLATFORM} status={status} result={result} failed={false} />)
+    root.render(<PublishReview platform={PLATFORM} status={status} result={result} failed={false} compatibilityWarnings={warnings} />)
   })
 }
 
@@ -76,6 +76,32 @@ afterEach(() => {
 })
 
 describe('发布预检面板', () => {
+  it('有缺图时总览优先显示必处理项，风险与兼容提示分组', () => {
+    render(resultOf(HTML), 'typeset', [
+      { id: 'table', kind: 'table', severity: 'info', message: '表格样式降级', action: '核对格式', excerpt: '' },
+      { id: 'image', kind: 'image', severity: 'blocker', message: '图片待补插', action: '补插图片', excerpt: '' },
+    ])
+    expect(button('发布前总览').getAttribute('popovertarget')).toBe('publish-review-details')
+    expect(terms('.publish-review__status')).toBe('1 项需处理 · 1 项疑似风险')
+    const categories = [...host.querySelectorAll('.publish-review__group')].map((item) => item.textContent)
+    expect(categories[0]).toContain('图片待补插')
+    expect(categories[1]).toContain('正文第 2 个文字块')
+    expect(categories[2]).toContain('表格样式降级')
+  })
+
+  it('改稿后即使前后都无风险，也不保留上次手动检测时间', () => {
+    const html = '<p>欢迎参加。</p>'
+    article.innerHTML = html
+    render(resultOf(html))
+    act(() => button('一键检测').click())
+    expect(terms('.publish-review__status')).toContain('重新检测')
+    const edited = '<p>欢迎大家参加。</p>'
+    article.innerHTML = edited
+    render(resultOf(edited))
+    expect(terms('.publish-review__status')).toBe('本地未发现疑似风险')
+    expect(terms('.publish-review__check')).not.toContain('已按当前正文检测')
+  })
+
   it('每条提示都带一个定位按钮', () => {
     render(resultOf(HTML))
     expect(terms('.publish-review__status')).toBe('发现 1 项疑似风险')
@@ -141,7 +167,7 @@ describe('发布预检面板', () => {
   it('风险详情与关闭入口使用同一个原生浮层，检测按钮保持独立', () => {
     render(resultOf(HTML))
     const details = host.querySelector('[popover="auto"]')
-    expect(details?.id).toBe(button('发布预检').getAttribute('popovertarget'))
+    expect(details?.id).toBe(button('发布前总览').getAttribute('popovertarget'))
     expect(details?.id).toBe(button('关闭详情').getAttribute('popovertarget'))
     expect(button('关闭详情').getAttribute('popovertargetaction')).toBe('hide')
     expect(details?.contains(button('定位'))).toBe(true)

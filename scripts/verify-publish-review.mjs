@@ -28,6 +28,7 @@ try {
     const pageErrors = []
     page.on('pageerror', (error) => pageErrors.push(error.message))
     await page.goto(target.href)
+    await page.locator('.workspace[aria-busy="false"]').waitFor()
     const source = page.getByRole('textbox', { name: 'Markdown 源稿' })
     const tabs = page.getByRole('tab')
     const review = page.locator('.publish-review')
@@ -40,10 +41,8 @@ try {
     const clipboard = () => page.evaluate(() => navigator.clipboard.readText())
     const typeset = async (markdown) => {
       if (await source.evaluate((el) => el.readOnly)) {
-        const prompt = page.waitForEvent('dialog')
-        const importing = page.locator('.panel--source input[accept^=".md,"]').setInputFiles({ name: '预检样稿.md', mimeType: 'text/markdown', buffer: Buffer.from(markdown) })
-        await (await prompt).accept()
-        await importing
+        await page.locator('.panel--source input[accept^=".md,"]').setInputFiles({ name: '预检样稿.md', mimeType: 'text/markdown', buffer: Buffer.from(markdown) })
+        await page.getByText('已另存为新草稿，上一稿仍在草稿箱。', { exact: true }).waitFor()
         await page.locator('.status-chip[data-state="ready"]').waitFor()
       } else await source.fill(markdown)
       await page.getByRole('button', { name: '一键排版', exact: true }).click()
@@ -123,6 +122,7 @@ try {
     assert.equal(await source.evaluate((el) => el.readOnly), true)
     assert.equal(await source.inputValue(), riskyDraft)
     await typeset('# 社区阅读活动\n\n欢迎带一本喜欢的书。')
+    await tabs.nth(4).click()
     assert.equal(await status.textContent(), '本地未发现疑似风险')
     await toggleSummary(false)
     assert.equal(await body.isHidden(), true)
@@ -133,12 +133,11 @@ try {
     await page.screenshot({ path: join(out, `clean-${width}.png`) })
     await typeset('# 工厂观察\n\n媒体来源：<https://example.test/first>\n\n另一来源：<https://example.test/second>')
     await tabs.nth(3).click()
-    const compatibility = page.locator('.compat')
-    assert.equal(await compatibility.locator('.compat__summary').innerText(), '2 项兼容性提示')
-    assert.equal(await status.textContent(), '本地未发现疑似风险')
+    assert.equal(await status.textContent(), '2 项兼容性提示')
+    assert.equal(await body.locator('.compat__item').count(), 2)
     assert.equal(await page.locator('.article a').count(), 0)
-    const compatToggle = compatibility.getByRole('button', { name: '百家号兼容性', exact: true })
-    const compatPanel = compatibility.locator('[popover]')
+    const compatToggle = summary
+    const compatPanel = body
     const checkCompatPlacement = async (mode) => {
       await compatToggle.scrollIntoViewIfNeeded()
       await compatPanel.waitFor({ state: 'hidden' })
@@ -294,8 +293,8 @@ try {
     await page.screenshot({ path: join(out, `rechecked-${width}.png`) })
 
     // 命中从 <br> 换行处开始时（Markdown 硬换行）也要能定位，不能抛异常。
-    await page.getByRole('tab', { name: /^搜狐/ }).click()
     await typeset('# 社区活动\n\n甲  \n咨询王老师购买课程\n\n正文结尾。')
+    await page.getByRole('tab', { name: /^搜狐/ }).click()
     assert.equal(await status.textContent(), '发现 1 项疑似风险')
     await toggleSummary(true)
     await review.getByRole('button', { name: /^定位/ }).first().click()

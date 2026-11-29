@@ -264,23 +264,19 @@ try {
   await ui.button('编辑正文').click()
   assert.equal(await ui.title.inputValue(), '重试后保存的标题')
 
-  const replacement = { name: 'new.md', mimeType: 'text/markdown', buffer: Buffer.from('# 新原稿\n\n新正文。') }
+  const newDraft = { name: 'new.md', mimeType: 'text/markdown', buffer: Buffer.from('# 新原稿\n\n新正文。') }
   const importFile = ui.page.locator('.panel--source > input[type=file]')
-  const importWith = async (decision) => {
-    await Promise.all([
-      ui.page.waitForEvent('dialog').then((dialog) => dialog[decision]()),
-      importFile.setInputFiles(replacement),
-    ])
-  }
-  await importWith('dismiss')
-  assert.equal(await ui.source.inputValue(), markdown)
-  await importWith('accept')
+  await importFile.setInputFiles(newDraft)
   await ui.page.getByText(/已导入 new\.md/).waitFor()
   await ui.saved()
   await ui.page.reload()
   await ui.saved()
   assert.equal(await ui.source.inputValue(), '# 新原稿\n\n新正文。')
   assert.equal(await ui.article.count(), 0)
+  await ui.button('草稿箱').click()
+  await ui.button('恢复测试标题').click()
+  await ui.article.getByAltText('inserted').waitFor()
+  assert.equal(await ui.source.inputValue(), markdown, '导入新稿后可返回原稿及本地配图')
 
   await ui.page.addInitScript(() => {
     Object.defineProperty(window, 'indexedDB', { get() { return undefined } })
@@ -289,7 +285,7 @@ try {
   await ui.status('load-error').waitFor()
   assert(await ui.source.isEditable(), '本机存储不可用时仍可编辑和复制备份')
   assert.deepEqual(errors, [])
-  console.log('Chrome pass: tab and browser restart, source and independent drafts, templates and images, quota rollback, retry, stale tabs, draft replacement, DeepSeek configuration restore, manual request only, opt-out and clear.')
+  console.log('Chrome pass: tab and browser restart, source and independent drafts, templates and images, quota rollback, retry, stale tabs, non-destructive import, DeepSeek configuration restore, manual request only, opt-out and clear.')
 } finally {
   await context?.close()
   if (dirname(profile) === tmp && basename(profile).startsWith('typeset-draft-test-')) {

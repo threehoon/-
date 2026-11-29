@@ -271,7 +271,7 @@ describe('工作台整页流程', () => {
     await typesetWithShortcut()
     act(() => document.getElementById('platform-tab-baijiahao')?.click())
     expect(queryText('.compat__message')).toContain('网址仍在正文')
-    expect(queryText('.publish-review__status')).toBe('本地未发现疑似风险')
+    expect(queryText('.publish-review__status')).toBe('1 项兼容性提示')
     act(() => buttonByText('复制标题').click())
     await flush()
     expect(confirm).not.toHaveBeenCalled()
@@ -322,7 +322,7 @@ describe('工作台整页流程', () => {
     typeSource('# 活动报道\n\n参考[**完整报告**](https://example.test/story)。\n\n完整报告已经归档。')
     await typesetWithShortcut()
     act(() => document.getElementById('platform-tab-baijiahao')?.click())
-    expect(queryText('.publish-review__status')).toBe('本地未发现疑似风险')
+    expect(queryText('.publish-review__status')).toBe('1 项兼容性提示')
     act(() => buttonByText('复制标题').click())
     await flush()
     expect(confirm).not.toHaveBeenCalled()
@@ -344,14 +344,16 @@ describe('工作台整页流程', () => {
     expect(copy.mock.calls[0]?.[0].plainText).toContain('完整报告已经归档')
   })
 
-  it('搜狐号外链同时出现在两个详情面板时，正文复制只提示一次发布风险', async () => {
+  it('搜狐号外链只列为一条疑似发布风险，正文复制仍只提示一次', async () => {
     const copy = vi.spyOn(corePorts, 'copyRichText')
     const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
     renderApp()
     typeSource('# 活动报道\n\n媒体来源：<https://example.test/story>')
     await typesetWithShortcut()
     act(() => document.getElementById('platform-tab-sohu')?.click())
-    expect(queryText('.compat__message')).toContain('正文仍有站外链接或明文网址')
+    expect(queryText('.publish-review__finding-title')).toContain('搜狐号：正文或标题含站外网址')
+    expect(container.querySelectorAll('.publish-review__findings li')).toHaveLength(1)
+    expect(container.querySelector('.compat__list')).toBeNull()
     expect(queryText('.publish-review__status')).toBe('发现 1 项疑似风险')
     act(() => buttonByText('复制正文').click())
     expect(confirm).toHaveBeenCalledOnce()
@@ -684,7 +686,7 @@ describe('工作台整页流程', () => {
     expect(sourceDraft()).toBe('# 标题\n\n原正文。')
   })
 
-  it('失败或取消导入不改旧稿；确认替换才清空右侧，再按新原稿排版', async () => {
+  it('草稿箱不可用时，失败或取消导入不改旧稿；备份提示后确认才替换', async () => {
     await editArticle()
     act(() => setValue(titleField(), '上一稿平台标题'))
     const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true)
@@ -692,6 +694,7 @@ describe('工作台整页流程', () => {
     expect(queryText('.import-notice')).toContain('没有可排版的文字')
     expect(confirm).not.toHaveBeenCalled()
     await importDraft('# 新标题\n\n新版本。')
+    expect(confirm).toHaveBeenLastCalledWith(expect.stringContaining('本机草稿箱不可用'))
     expect(titleField().value).toBe('上一稿平台标题')
     expect(queryText('.article')).toBe('已修改的正文。')
     expect(sourceDraft()).toBe('# 标题\n\n原正文。')
@@ -978,15 +981,16 @@ describe('工作台整页流程', () => {
     expect(queryText('.compat__excerpt')).toContain(url)
     expect(queryText('.compat__action')).toContain('原位置手动补插')
 
-    const toggle = buttonByText('微信公众号兼容性')
+    const toggle = buttonByText('发布前总览')
     const details = document.getElementById(toggle.getAttribute('popovertarget') ?? '')
     expect(details?.getAttribute('popover')).toBe('auto')
     expect(details?.querySelectorAll('.compat__message')).toHaveLength(1)
+    expect(queryText('.publish-review__status')).toBe('1 项需处理')
 
     vi.spyOn(window, 'confirm').mockReturnValue(true)
     await importDraft('# 新稿\n\n不含图片的正文。')
     await typesetWithShortcut()
-    expect(container.querySelector('.compat')).toBeNull()
+    expect(container.querySelector('.compat__list')).toBeNull()
   })
 
   it('图片位置改变时兼容性提示随之更新；删除坏图后复制不再要求确认', async () => {
@@ -1010,7 +1014,7 @@ describe('工作台整页流程', () => {
     removeFirstImage()
     expect(queryText('.compat__message')).toContain('第 1 张预览图片「坏图」')
     removeFirstImage()
-    expect(container.querySelector('.compat')).toBeNull()
+    expect(container.querySelector('.compat__list')).toBeNull()
     act(() => buttonByText('复制正文').click())
     await flush()
     expect(confirm).not.toHaveBeenCalled()
@@ -1034,7 +1038,7 @@ describe('工作台整页流程', () => {
     expect(confirm).not.toHaveBeenCalled()
     expect(copy).toHaveBeenCalledOnce()
     expect(copy.mock.calls[0]?.[0].plainText).toContain(copied)
-    expect(queryText('.compat__summary')).not.toContain('复制前需确认')
+    expect(queryText('.publish-review__status')).toMatch(/请核对|兼容性提示/u)
   })
 
   it('无警告的成稿不占用提示空间，可直接复制正文', async () => {
@@ -1044,7 +1048,7 @@ describe('工作台整页流程', () => {
     typeSource('# 一篇中文样稿\n\n第一段正文。')
     await typesetWithShortcut()
 
-    expect(container.querySelector('.compat')).toBeNull()
+    expect(container.querySelector('.compat__list')).toBeNull()
     expect(container.querySelector('.preview-banner')).toBeNull()
     expect(queryText('.status-chip')).toContain('已排版')
     expect(queryText('.article')).toBe('第一段正文。')

@@ -1,21 +1,30 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { captureDraft, DraftConflict, openDraftStore, type DraftStore } from './draft-store'
+import { captureDraft, DraftConflict, openDraftStore, type DraftStore, type DraftSummary } from './draft-store'
 import type { StudioState } from './studio-state'
 
-export type DraftStatus = 'loading' | 'ready' | 'saving' | 'saved' | 'load-error' | 'save-error' | 'conflict'
+export type DraftStatus = 'loading' | 'ready' | 'saving' | 'saved' | 'load-error' | 'draft-unreadable' | 'save-error' | 'conflict'
 
 type Snapshot = ReturnType<typeof captureDraft>
 interface DraftSession {
   readonly store: DraftStore
+  canSave: boolean
   pending: Snapshot | null
-  writing: boolean
+  writing: Promise<void> | null
   conflicted: boolean
 }
 
 export function useDraftPersistence(restore: (store: DraftStore) => void) {
   const [status, setStatus] = useState<DraftStatus>(() => typeof indexedDB === 'undefined' ? 'load-error' : 'loading')
+  const [drafts, setDrafts] = useState<readonly DraftSummary[]>([])
+  const [activeId, setActiveId] = useState<string | null>(null)
   const session = useRef<DraftSession | null>(null)
   const unsaved = useRef(false)
+  const listing = useRef(0)
+
+  const updateSummary = useCallback((summary: DraftSummary) => {
+    ++listing.current
+    setDrafts((entries) => [...entries.filter(({ id }) => id !== summary.id), summary])
+  }, [])
 
   useEffect(() => {
     if (typeof indexedDB === 'undefined') return
@@ -25,13 +34,17 @@ export function useDraftPersistence(restore: (store: DraftStore) => void) {
         store.close()
         return
       }
+      const opened: DraftSession = { store, canSave: false, pending: null, writing: null, conflicted: false }
+      session.current = opened
+      setDrafts(store.initialDrafts)
       try {
+        if (store.activeId === null) throw new Error('No readable draft selected')
         restore(store)
-        session.current = { store, pending: null, writing: false, conflicted: false }
+        opened.canSave = true
+        setActiveId(store.activeId)
         setStatus(store.snapshot?.state.markdown ? 'saved' : 'ready')
       } catch {
-        store.close()
-        setStatus('load-error')
+        setStatus('draft-unreadable')
       }
     }, () => {
       if (!disposed) setStatus('load-error')
@@ -55,21 +68,23 @@ export function useDraftPersistence(restore: (store: DraftStore) => void) {
   }, [status])
 
   const save = useCallback((state: StudioState, images: ReadonlyMap<string, Blob>) => {
-    unsaved.current = true
     const current = session.current
+    if (current && !current.canSave) return
+    unsaved.current = true
     if (!current || current.conflicted) return
     current.pending = captureDraft(state, images)
     if (current.writing) return
     setStatus('saving')
-    current.writing = true
+
     // Start the first write in the input event, not in an idle callback or on unload.
     // While it commits, keep only the newest snapshot rather than queueing every keystroke.
-    void (async () => {
+    current.writing = (async () => {
       try {
         while (current.pending && session.current === current) {
           const next = current.pending
           current.pending = null
-          await current.store.save(next)
+          const summary = await current.store.save(next)
+          if (session.current === current) updateSummary(summary)
         }
         if (session.current !== current) return
         unsaved.current = false
@@ -79,11 +94,84 @@ export function useDraftPersistence(restore: (store: DraftStore) => void) {
         current.conflicted = error instanceof DraftConflict
         setStatus(current.conflicted ? 'conflict' : 'save-error')
       } finally {
-        current.writing = false
+        current.writing = null
         current.pending = null
       }
     })()
+  }, [updateSummary])
+
+  const cleanSession = useCallback(async (allowUnsaved = false) => {
+    const current = session.current
+    if (!current) throw new Error('本机草稿存储不可用。')
+    await current.writing
+    if (session.current !== current) throw new Error('本机草稿存储已关闭。')
+    if (current.conflicted) throw new Error('另一标签页已更新这篇稿件。若本页有改动，请先备份再刷新。')
+    if (!allowUnsaved && unsaved.current) throw new Error('当前稿件尚未保存。请继续编辑以重试，或先导出整稿。')
+    return current
   }, [])
 
-  return { status, save }
+  const replace = useCallback(async (snapshot: Snapshot, mode: 'backup' | 'empty-import' = 'backup') => {
+    const current = await cleanSession(mode === 'backup')
+    if (!current.canSave) throw new Error('没有可写入的本机草稿。')
+    try {
+      const summary = await current.store.save(snapshot)
+      if (session.current !== current) return
+      updateSummary(summary)
+      unsaved.current = false
+      setStatus('saved')
+    } catch (error) {
+      if (error instanceof DraftConflict) {
+        current.conflicted = true
+        setStatus('conflict')
+        throw new Error(mode === 'empty-import'
+          ? '另一标签页已更新草稿。当前稿件未改动，请刷新后重新导入。'
+          : '另一标签页已更新草稿，请先备份本页并刷新。')
+      }
+      throw new Error('未能写入本机，原草稿已保留。')
+    }
+  }, [cleanSession, updateSummary])
+
+  const create = useCallback(async (snapshot: Snapshot) => {
+    const current = await cleanSession()
+    try {
+      const summary = await current.store.create(snapshot)
+      if (session.current !== current) return
+      current.canSave = true
+      updateSummary(summary)
+      setActiveId(summary.id)
+      setStatus(snapshot.state.markdown ? 'saved' : 'ready')
+    } catch {
+      throw new Error('未能在本机新建草稿，当前稿件已保留。')
+    }
+  }, [cleanSession, updateSummary])
+
+  const switchTo = useCallback(async (id: string, prepare: (snapshot: Snapshot) => StudioState) => {
+    const current = await cleanSession()
+    try {
+      const state = await current.store.switchTo(id, prepare)
+      if (session.current === current) {
+        current.canSave = true
+        setActiveId(id)
+        setStatus(state.markdown ? 'saved' : 'ready')
+      }
+      return state
+    } catch (error) {
+      if (error instanceof DraftConflict) throw new Error('要打开的草稿刚被另一标签页更新，请重试。')
+      throw new Error('未能打开所选草稿，当前稿件已保留。')
+    }
+  }, [cleanSession])
+
+  const refresh = useCallback(async () => {
+    const current = session.current
+    if (!current) throw new Error('本机草稿存储不可用。')
+    const request = ++listing.current
+    try {
+      const entries = await current.store.list()
+      if (session.current === current && listing.current === request) setDrafts(entries)
+    } catch {
+      throw new Error('未能刷新草稿列表，请重试。')
+    }
+  }, [])
+
+  return { status, save, replace, drafts, activeId, create, switchTo, refresh }
 }

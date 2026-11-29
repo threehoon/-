@@ -1,0 +1,99 @@
+.editor-tools .editor-tools__button.editor-tools__more {
+  padding-inline: var(--space-2);
+  font-size: var(--text-xs);
+}
+
+.editor-tools__more:has(+ :popover-open) {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.editor-tools__popover {
+  --editor-format-menu-width: min(10rem, calc(100vw - var(--space-3) * 2));
+  position: fixed;
+  inset: auto var(--space-3) var(--space-3);
+  margin: 0 auto;
+  inline-size: var(--editor-format-menu-width);
+  max-block-size: min(18rem, calc(100dvh - var(--space-3) * 2));
+  padding: var(--space-1);
+  overflow: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--fg);
+}
+
+.editor-tools__popover:popover-open {
+  display: grid;
+  gap: 2px;
+}
+
+@supports (top: anchor(--article-format-bar bottom)) and (position-try-fallbacks: --article-format-above) {
+  /* Anchor the vertical edge to the whole row, including a wrapped proofing group. */
+  .article-edit__toolbar:has(> .editor-tools > .editor-tools__more) {
+    anchor-name: --article-format-bar;
+    anchor-scope: --article-format-bar, --article-format-trigger;
+  }
+
+  .editor-tools__more { anchor-name: --article-format-trigger; }
+
+  .editor-tools__popover {
+    top: anchor(--article-format-bar bottom);
+    right: clamp(var(--space-3), anchor(--article-format-trigger right), 100% - var(--space-3) - var(--editor-format-menu-width));
+    bottom: auto;
+    left: auto;
+    margin: var(--space-1) 0;
+    position-try-fallbacks: --article-format-above, --article-format-viewport;
+  }
+}
+
+@position-try --article-format-above {
+  top: auto;
+  bottom: anchor(--article-format-bar top);
+}
+
+@position-try --article-format-viewport {
+  top: auto;
+  right: var(--space-3);
+  bottom: var(--space-3);
+  left: var(--space-3);
+  margin: 0 auto;
+}
+
+.editor-tools__option {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-block-size: var(--space-8);
+  padding: var(--space-1) var(--space-2);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: var(--text-sm);
+  text-align: start;
+  cursor: pointer;
+}
+
+.editor-tools__option:hover:not(:disabled) {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.editor-tools__option:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.editor-tools__option:focus-visible { outline-offset: -2px; }
+
+@media (pointer: coarse) {
+  .editor-tools__option { min-block-size: calc(var(--space-10) + var(--space-1)); }
+}
+
+@media (max-width: 480px) {
+  .editor-tools__popover { --editor-format-menu-width: min(14rem, calc(100vw - var(--space-3) * 2)); }
+  .editor-tools__popover:popover-open { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

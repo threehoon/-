@@ -113,7 +113,7 @@ try {
   assert.equal(await previewTitle.textContent(), '选择前的知乎标题')
   assert.match(await article.textContent(), /同步前，来源已改/)
   assert.equal(await article.locator('table, a').count(), 0)
-  await button('百家号兼容性').click()
+  await button('发布前总览').click()
   await page.locator('.compat__message').filter({ hasText: /表格已按原行序转为/u }).waitFor()
   await page.keyboard.press('Escape')
   await tab('sohu').click()
