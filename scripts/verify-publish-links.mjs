@@ -45,7 +45,7 @@ export async function verifyPublishLinks({ browser, target, out }) {
       const publish = page.getByRole('button', { name: '视频发布入口', exact: true })
       const linksNav = page.getByRole('navigation', { name: '视频发布入口', exact: true })
       const linkFor = (name) => linksNav.getByRole('link', { name: `${name} 发布页（在新标签页打开）`, exact: true })
-      const toolbar = page.locator('.action-bar')
+      const toolbar = page.locator(width === 390 ? '.action-bar__utilities' : '.action-bar')
       const edit = page.getByRole('button', { name: '编辑正文', exact: true })
 
       if (width === 1440) {
@@ -92,7 +92,9 @@ export async function verifyPublishLinks({ browser, target, out }) {
       const closed = await toolbar.boundingBox()
       const triggerBox = await publish.boundingBox()
       await currentPlatform.focus()
-      await page.keyboard.press('Tab')
+      for (let step = 0; step < 6 && !(await publish.evaluate((el) => document.activeElement === el)); step += 1) {
+        await page.keyboard.press('Tab')
+      }
       assert(await publish.evaluate((el) => document.activeElement === el && getComputedStyle(el).outlineWidth === '2px'))
       await page.keyboard.press('Enter')
       await linksNav.waitFor()

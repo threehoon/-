@@ -139,6 +139,7 @@ class BlockRenderer {
     action: string,
     excerpt: string,
     locations?: readonly CompatibilityLocation[],
+    copyEvidence?: CompatWarning['copyEvidence'],
   ): void {
     this.warningSeq += 1
     this.warnings.push({
@@ -149,6 +150,7 @@ class BlockRenderer {
       action,
       excerpt: excerpt.trim().length > 0 ? excerpt : '（原文片段为空）',
       ...(locations?.length ? { locations } : {}),
+      ...(copyEvidence ? { copyEvidence } : {}),
     })
   }
 
@@ -281,14 +283,17 @@ class BlockRenderer {
       return this.renderImage(definition.url, node.alt ?? '', definition.title)
     }
     const label = node.alt ?? node.label ?? node.identifier
+    const marker = `［图片补插位：${label}］`
     this.warn(
       'image',
       'blocker',
       '引用式图片没有找到对应的图片定义，已在原位置插入补插标记。',
       '请在源稿补上定义行，例如 `[图注]: https://example.com/a.png`，或直接选中本地图片重新配对。',
       `![${label}][${node.identifier}]`,
+      undefined,
+      { kind: 'image-placeholder', text: marker },
     )
-    return this.imageMarker(`［图片补插位：${label}］`)
+    return this.imageMarker(marker)
   }
 
   private renderHeading(node: Heading): Piece {
@@ -650,18 +655,19 @@ class BlockRenderer {
 
     if (this.capabilities.links === 'degrade') {
       const address = /^https?:\/\/(.+)/i.exec(verdict.url)?.[1]
-      const urlStillVisible = address !== undefined && (
-        inner.text.includes(verdict.url) || (/^www\./i.test(address) && inner.text.includes(address))
-      )
+      const displayedUrl = !address ? null : inner.text.includes(verdict.url) ? verdict.url
+        : /^www\./i.test(address) && inner.text.includes(address) ? address : null
       this.warn(
         'link',
         'info',
-        urlStillVisible
+        displayedUrl
           ? '已取消外链的点击功能，但网址仍在正文。'
           : '已取消外链的点击功能，只保留链接文字。',
         `原地址：${verdict.url}。发布前请核对该平台是否允许外链或明文网址；如不允许，可只保留来源名称和文章标题。`,
         truncateExcerpt(`[${inner.text}](${verdict.url})`),
         this.sourceOnly(node),
+        displayedUrl ? { kind: 'visible-url', text: displayedUrl }
+          : inner.text.trim() ? { kind: 'removed-link', text: inner.text.trim() } : undefined,
       )
       return inner
     }
@@ -690,6 +696,7 @@ class BlockRenderer {
     const shownSource = source.trim().length > 0 ? source.trim() : '未填写地址'
     const name = altText.length > 0 ? altText : shownSource
     const markerText = `［图片补插位：${altText.length > 0 ? `${altText}（${shownSource}）` : shownSource}］`
+    const copyEvidence = { kind: 'image-placeholder', text: markerText } as const
     const excerpt = `![${altText}](${source})`
 
     if (resolved.kind === 'missing') {
@@ -699,6 +706,8 @@ class BlockRenderer {
         '图片没有与本地文件配对，已在原位置插入补插标记。',
         '在图片配对区为这个路径选择本地文件后重新排版，或在平台编辑器里于标记处手动插入图片。',
         truncateExcerpt(excerpt),
+        undefined,
+        copyEvidence,
       )
       return this.imageMarker(markerText)
     }
@@ -710,6 +719,8 @@ class BlockRenderer {
         `图片地址不能用于正文（${resolved.reason}），已转为补插标记。`,
         '改用 https 图片外链，或为该路径选择本地图片后重新排版。',
         truncateExcerpt(excerpt),
+        undefined,
+        copyEvidence,
       )
       return this.imageMarker(markerText)
     }
@@ -721,6 +732,8 @@ class BlockRenderer {
         '该平台可能不保留图片，已在原位置插入补插标记。',
         '复制正文后，在平台编辑器里按标记位置逐张插入图片，再预览确认。',
         truncateExcerpt(excerpt),
+        undefined,
+        copyEvidence,
       )
       return this.imageMarker(markerText)
     }

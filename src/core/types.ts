@@ -102,7 +102,7 @@ export type WarningKind =
   | 'heading'
   | 'blockquote'
 
-/** `blocker` 表示该内容在目标平台无法自动保留，复制前必须让用户看到。 */
+/** 兼容清单的说明等级；是否中断复制另按所复制字段和当前成稿的证据决定。 */
 export type WarningSeverity = 'info' | 'attention' | 'blocker'
 
 export interface SourceSpan {
@@ -133,6 +133,11 @@ export interface CompatWarning {
   readonly source?: 'live' | 'source'
   /** 排版时记录的位置，图片加载失败时使用当前成稿的图片序号。 */
   readonly locations?: readonly CompatibilityLocation[]
+  /** 排版时观察到的正文结果；复制前还需确认对应内容仍在成稿中。 */
+  readonly copyEvidence?:
+    | { readonly kind: 'image-placeholder'; readonly text: string }
+    | { readonly kind: 'visible-url'; readonly text: string }
+    | { readonly kind: 'removed-link'; readonly text: string }
 }
 
 export interface RenderedDocument {

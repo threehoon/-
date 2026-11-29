@@ -14,7 +14,7 @@ import type { StudioApi } from '@/app/use-studio'
 import { formatClock } from '@/app/text'
 import { Icon } from '@/components/Icon'
 import { EditableArticle, type ArticleLayout } from './EditableArticle'
-import { ArticleCheck } from './ArticleCheck'
+import { ArticleCheck, ProofingToolsButton } from './ArticleCheck'
 import type { DeepSeekConfig } from './deepseek-check'
 import { CompatibilityList, type LocateFeedback } from './CompatibilityList'
 import { compatibilityTargets, locateRange } from './issue-locations'
@@ -26,7 +26,7 @@ const FOCUS_CANVAS_CONTROLS = [
   { label: '画布高度', min: 50, max: 100, step: 5, unit: '%' },
   { label: '正文显示比例', min: 75, max: 125, step: 5, unit: '%' },
 ] as const
-const DEFAULT_FOCUS_CANVAS = [920, 100, 100] as const
+const DEFAULT_FOCUS_CANVAS = [800, 100, 100] as const
 
 type FocusCanvasSize = readonly [width: number, height: number, zoom: number]
 
@@ -98,7 +98,7 @@ export interface PreviewPanelProps {
   readonly renderActions?: (editAction: ReactNode, focusAction: ReactNode, editing: boolean, templateBlockReason: string | null) => ReactNode
   readonly compatibilityWarnings?: readonly CompatWarning[]
   readonly onLocateSource?: (location: CompatibilityLocation) => boolean
-  readonly publishReview?: ReactNode
+  readonly renderPublishReview?: (proofingAction: ReactNode, draftAction: ReactNode) => ReactNode
   readonly onImageError?: (src: string) => void
   readonly deepSeekConfig?: DeepSeekConfig | null
   readonly aiRevision?: number
@@ -134,7 +134,7 @@ export function PreviewPanel({
   renderActions,
   compatibilityWarnings = NO_WARNINGS,
   onLocateSource,
-  publishReview,
+  renderPublishReview,
   deepSeekConfig,
   aiRevision = 0,
   onOpenAiSettings,
@@ -182,8 +182,11 @@ export function PreviewPanel({
       : { status: 'unavailable', message: '当前无法可靠定位，请按原文片段查找。' }
   }
 
-  function renderLayout({ action, focusAction, tools, article, editing, templateBlockReason = null }: ArticleLayout) {
+  function renderLayout({ action, focusAction, tools, draftAction, article, editing, templateBlockReason = null }: ArticleLayout) {
     const isEditing = Boolean(editing || focused)
+    const proofingAction = document && !editing ? (
+      <ProofingToolsButton disabled={!canCheck || !(deepSeekConfig || onOpenAiSettings || contentBaseline)} />
+    ) : null
     const capabilityNote = focused ? null : (
       <p className="capability-note" data-evidence={platform.capabilityEvidence}>
         <Icon name="info" />
@@ -227,7 +230,22 @@ export function PreviewPanel({
             role="group"
             aria-label={`${platform.name}成稿预览画布，可滚动`}
           >
-            {publishReview}
+            <div className="preview__mast" data-editing={isEditing}>
+              {editing && onTitleEdit ? (
+                <div className="field article-title-field">
+                  <label className="field__label" htmlFor="platform-article-title">当前平台标题</label>
+                  <input
+                    className="field__input"
+                    id="platform-article-title"
+                    type="text"
+                    value={titleInput}
+                    onChange={(event) => onTitleEdit(event.currentTarget.value)}
+                    placeholder="填写当前平台的标题（可留空）"
+                  />
+                </div>
+              ) : null}
+              {renderPublishReview ? renderPublishReview(proofingAction, draftAction) : <>{proofingAction}{draftAction}</>}
+            </div>
             {status === 'empty' ? (
               <div className="preview-empty">
                 <Icon name="file" size={28} className="preview-empty__icon" />
@@ -310,22 +328,9 @@ export function PreviewPanel({
                   enabled={canCheck}
                   baseline={contentBaseline}
                   locatorHost={aiLocatorHost}
-                  inEditor={Boolean(editing)}
                   warnings={canCheck ? compatibilityWarnings : NO_WARNINGS}
                 />
-                {editing && onTitleEdit ? (
-                  <div className="field article-title-field">
-                    <label className="field__label" htmlFor="platform-article-title">当前平台标题</label>
-                    <input
-                      className="field__input"
-                      id="platform-article-title"
-                      type="text"
-                      value={titleInput}
-                      onChange={(event) => onTitleEdit(event.currentTarget.value)}
-                      placeholder="填写当前平台的标题（可留空）"
-                    />
-                  </div>
-                ) : document.title === null ? null : (
+                {(editing && onTitleEdit) || document.title === null ? null : (
                   <h2 className="article-title" style={{ fontFamily: DEFAULT_ARTICLE_FONT }}>{document.title}</h2>
                 )}
                 {article}
@@ -344,10 +349,8 @@ export function PreviewPanel({
               </div>
             ) : null}
 
-            {isEditing ? capabilityNote : null}
+            {capabilityNote}
           </div>
-
-          {isEditing ? null : capabilityNote}
         </section>
       </>
     )

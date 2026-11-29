@@ -6,6 +6,8 @@ import { resetWorkbench } from './reset-workbench.mjs'
 const commandKey = process.platform === 'darwin' ? 'Meta' : 'Control'
 const CJK_DRAFT = '# 性能样稿\n\n' + ('字'.repeat(100) + '\n\n').repeat(100)
 const EDIT_LIMIT_MS = 300
+const SPLIT_PAPER_WIDTH = 760
+const DEFAULT_FOCUS_WIDTH = 800
 
 export async function verifyEditorExperience({ page, context, source, trigger, copyBody, shot, png }) {
   const openEditor = page.getByRole('button', { name: '编辑正文', exact: true })
@@ -96,6 +98,14 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
     })
   }
 
+  async function hasEditorFocusGuide() {
+    return editor.evaluate((el) => {
+      const paper = getComputedStyle(el.closest('.preview-canvas'))
+      return document.activeElement === el && getComputedStyle(el).outlineStyle === 'none' &&
+        paper.borderInlineStartStyle === 'solid' && paper.borderInlineStartColor !== paper.borderInlineEndColor
+    })
+  }
+
   async function clipboardHtml() {
     return page.evaluate(async () => {
       const [item] = await navigator.clipboard.read()
@@ -103,10 +113,8 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
     })
   }
 
-  async function copyCurrentBody({ expectWarning = false } = {}) {
-    const warning = expectWarning ? dismissDialog(true) : null
+  async function copyCurrentBody() {
     await copyBody.click()
-    if (warning) assert.match(await warning, /百家号兼容性提示/u)
     await page.getByText(/正文已复制为富文本/).waitFor()
     return clipboardHtml()
   }
@@ -165,7 +173,7 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
     assert(typesetMs > 0 && typesetMs < 2000, `10,000 字从点击到显示已排版耗时异常：${typesetMs} 毫秒`)
     assert.equal(await page.locator('.preview-banner').count(), 0, '顶栏已显示排版成功，成稿不应重复提示')
     await openEditor.press('Enter')
-    assert(await visibleOutline(editor), '键盘进入右侧编辑后焦点不可见')
+    assert(await hasEditorFocusGuide(), '键盘进入右侧编辑后应有单侧焦点提示，而非整圈描边')
     assert(await tools.evaluate((el) => !el.closest('.preview__scroll')))
     const toolTop = (await tools.boundingBox())?.y
     assert(await scroll.evaluate((el) => {
@@ -246,7 +254,25 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
     assert.match(await editor.innerText(), /右侧表格改动/)
     assert.equal(await source.inputValue(), draft, '降级表格的修改破坏了公共源稿')
     assert(!(await copyBody.isDisabled()), '保留的右侧修改应仍可复制')
-    assert.match(await copyCurrentBody({ expectWarning: true }), /右侧表格改动/)
+    assert((await page.locator('.compat__message').allTextContents()).some((message) => /表格.*样式不再保留/u.test(message)))
+    const pending = page.waitForEvent('dialog')
+    const copying = copyCurrentBody()
+    const confirmation = await pending
+    await confirmation.accept()
+    assert.match(confirmation.message(), /兼容性提示（1 项）.*只保留链接文字/su, '只为确实丢失的外链地址确认')
+    assert.doesNotMatch(await copying, /https:\/\/example\.test\/reference/u)
+    await selectRenderedWord(editor.locator('p').filter({ hasText: '外链原字' }), '外链原字')
+    await page.keyboard.insertText('资料已归档')
+    const dialogs = []
+    const observeDialog = async (dialog) => { dialogs.push(dialog.message()); await dialog.dismiss() }
+    page.on('dialog', observeDialog)
+    try {
+      assert.match(await copyCurrentBody(), /右侧表格改动/)
+      assert.deepEqual(dialogs, [], '没有实际发布风险的表格样式降级不应拦截复制')
+      assert.equal(await source.inputValue(), draft, '移除成稿的链接文字不会影响源稿')
+    } finally {
+      page.off('dialog', observeDialog)
+    }
     await shot('12-degraded-table-warning-1440')
   })
 
@@ -303,12 +329,6 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
     assert.match(await article.innerHTML(), /<(?:b|strong)\b[^>]*>加粗字/)
     assert.match(await article.innerHTML(), /background-color:[^>]+>标记字/)
   })
-
-  function dismissDialog(accept) {
-    const observed = page.waitForEvent('dialog')
-    page.once('dialog', (dialog) => accept ? dialog.accept() : dialog.dismiss())
-    return observed.then((dialog) => dialog.message())
-  }
 
   await scenario('A04', async () => {
     const draft = '# 平台状态验收\n\n甲乙丙丁。'
@@ -422,7 +442,7 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
       await dragDivider(1)
       const leftEdge = await measureSplit()
       near(leftEdge.left, leftMin, `${width}px 左栏下限`)
-      assert(leftEdge.right > normal.right && leftEdge.paper > normal.paper, `${width}px 向左拖未拓宽成稿和编辑画布`)
+      assert(leftEdge.right > normal.right && leftEdge.paper >= normal.paper, `${width}px 向左拖未拓宽成稿栏，或意外缩窄了画布`)
       assert.equal((await selection()).text, '乙丙', `${width}px 拖动丢失选区`)
       assert(await tools.evaluate((el) => [...el.querySelectorAll('button')].every((button) => {
         const area = el.getBoundingClientRect()
@@ -433,6 +453,7 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
       await dragDivider(width - 1)
       const rightEdge = await measureSplit()
       near(rightEdge.right, rightMin, `${width}px 右栏下限`)
+      assert(rightEdge.paper < normal.paper, `${width}px 右栏变窄后画布仍未适应`)
       const beforeMove = rightEdge.left
       await page.mouse.move(40, 100, { steps: 4 })
       near((await measureSplit()).left, beforeMove, '释放鼠标后仍在拖动')
@@ -505,7 +526,7 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
     await render(draft)
     await openFocus.click()
     await editor.waitFor()
-    assert(await visibleOutline(editor), '直接进入专注编辑后正文未聚焦')
+    assert(await hasEditorFocusGuide(), '点击进入专注编辑后应有单侧焦点提示，而非整圈描边')
     assert(!(await source.isVisible()) && !(await divider.isVisible()) && !(await tabs.first().isVisible()))
     assert.match(await page.locator('#platform-panel').getAttribute('aria-labelledby'), /platform/)
     assert(!(await copyBody.isDisabled()))
@@ -541,7 +562,7 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
     await openFocus.click()
     assert(await editor.evaluate((el) => window.qaOriginalEditor === el), '专注模式重新挂载了编辑器')
     assert.deepEqual(await selection(), selectionBefore, '进入专注丢失光标选区或焦点')
-    near((await canvas.boundingBox()).width, 920, '专注模式没有使用独立的默认画布宽度')
+    near((await canvas.boundingBox()).width, DEFAULT_FOCUS_WIDTH, '专注模式没有使用独立的默认画布宽度')
     assert(await tools.evaluate((el) => !el.closest('.preview__scroll')))
     await page.keyboard.insertText('已在专注修改')
     const modified = paragraphs[30].replace(/^.{4}/u, '已在专注修改')
@@ -587,6 +608,122 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
     await shot('19-returned-from-focus-1440')
   })
 
+  for (const mode of ['split', 'focus']) await scenario(`first-letter-${mode}`, async () => {
+    await page.setViewportSize({ width: 1440, height: 722 })
+    const draft = '# 首字回归\n\n' + Array.from({ length: 36 }, (_, i) => `第 ${i + 1} 段：测试第一次输入时的光标。`).join('\n\n')
+    await render(draft)
+    await (mode === 'focus' ? openFocus : openEditor).click()
+    const paragraph = editor.locator('p').nth(20)
+    await selectIn(paragraph, 6)
+    await editor.evaluate((el) => {
+      const scroller = el.closest('.preview__scroll')
+      const caret = getSelection().getRangeAt(0).getBoundingClientRect()
+      scroller.scrollTop += caret.bottom - Math.min(innerHeight, scroller.getBoundingClientRect().bottom) + 8
+    })
+    const geometry = () => editor.evaluate((el) => {
+      const scroller = el.closest('.preview__scroll')
+      const rect = scroller.getBoundingClientRect()
+      const caret = getSelection().getRangeAt(0).getBoundingClientRect()
+      return { top: rect.top, bottom: Math.min(rect.bottom, innerHeight), caretBottom: caret.bottom, scroll: scroller.scrollTop }
+    })
+    const before = await geometry()
+    assert(before.bottom - before.caretBottom >= 4 && before.bottom - before.caretBottom <= 10, `未把光标放到可视区底部：${JSON.stringify(before)}`)
+    await page.keyboard.insertText('新')
+    await frame()
+    const after = await geometry()
+    assert(after.caretBottom <= after.bottom, `首字把光标推出可视区：${JSON.stringify({ before, after })}`)
+    near(after.top, before.top, '已修改提示不应挤压正文')
+    near(after.scroll, before.scroll, '已可见的光标不应触发滚动')
+    assert.match(await paragraph.textContent(), /新/u)
+    if (mode === 'focus') await exitFocus.click()
+    await expectSource(draft)
+    const discard = page.getByRole('button', { name: '撤销右侧改动', exact: true })
+    await discard.click()
+    assert.doesNotMatch(await article.locator('p').nth(20).textContent(), /新/u)
+  })
+
+  await scenario('editor-entry-narrow', async () => {
+    await page.setViewportSize({ width: 390, height: 640 })
+    await render('# 窄屏编辑\n\n' + '这是可输入的成稿段落。\n\n'.repeat(30))
+    await openEditor.press('Enter')
+    await frame()
+    const actual = await editor.evaluate((el) => {
+      const selection = getSelection()
+      const caret = selection.rangeCount && selection.getRangeAt(0).getClientRects()[0]
+      const delivery = document.querySelector('.action-bar__delivery')
+      const bar = delivery?.getBoundingClientRect()
+      const clear = !bar?.height || !caret || caret.top >= bar.bottom || caret.bottom <= bar.top
+      return { focused: document.activeElement === el, collapsed: selection.isCollapsed, top: caret?.top, bottom: caret?.bottom, height: innerHeight, clear }
+    })
+    assert(actual.focused && actual.collapsed && actual.top >= 0 && actual.bottom <= actual.height && actual.clear, `窄屏初始光标不可见：${JSON.stringify(actual)}`)
+    await page.keyboard.insertText('新')
+    assert.match(await editor.textContent(), /新/u)
+  })
+
+  await scenario('article-first-screen', async () => {
+    await page.setViewportSize({ width: 1470, height: 726 })
+    const title = '实体企业如何选择陪跑服务：大机构和小团队的四个区别'
+    const draft = [
+      `# ${title}`,
+      '> 选择陪跑服务时，企业最难看清的不是报价，而是项目启动之后谁会长期跟进。方案写得再完整，也要回到车间去检验：**发现问题之后，第二天谁去现场跟进，谁负责把调整记录下来。**',
+      '---',
+      '第一段正文：先约定每周到现场的时间，再确认谁负责验收。',
+      ...Array.from({ length: 20 }, (_, i) => `第 ${i + 2} 段正文：核对交接记录，确认跟进人和完成时间。`),
+      '转发后领取资料。',
+    ].join('\n\n')
+    const proofing = page.getByRole('button', { name: '校对工具', exact: true })
+    const review = page.getByRole('region', { name: '发布预检', exact: true })
+    const firstParagraph = article.getByText(/^第一段正文：/u)
+    const measure = () => firstParagraph.evaluate((element) => {
+      const viewport = element.closest('.preview__scroll').getBoundingClientRect()
+      const paragraph = element.getBoundingClientRect()
+      const preview = element.closest('.preview-canvas').getBoundingClientRect()
+      return { paragraphBottom: paragraph.bottom, viewportBottom: viewport.bottom, canvasTop: preview.top }
+    })
+    await render(draft)
+    await openEditor.click()
+    await page.getByRole('textbox', { name: '当前平台标题' }).fill(`交接记录｜${title}`)
+    await scroll.evaluate((el) => { el.scrollTop = 0 })
+    const editing = await measure()
+    await shot('first-screen-edit-1470x726')
+    await page.getByRole('button', { name: '完成编辑', exact: true }).click()
+    await scroll.evaluate((el) => { el.scrollTop = 0 })
+    const reading = await measure()
+    await shot('first-screen-read-1470x726')
+    console.log('article-first-screen geometry:', { reading, editing })
+
+    assert(reading.viewportBottom - reading.paragraphBottom >= 120, '只读预览应完整显示导语后的第一段，并给后续正文留出空间')
+    assert(editing.viewportBottom - editing.paragraphBottom >= 180, '分栏编辑应在导语后的第一段以下保留足够的正文空间')
+    assert(await review.getByText('发现 1 项疑似风险').isVisible(), '预检风险摘要仍需可见')
+    assert.equal(await review.getByRole('button', { name: '校对工具', exact: true }).count(), 1, '读稿时预检和校对不再分占两行')
+    await proofing.click()
+    const details = page.getByRole('region', { name: '内容检查详情' })
+    await details.waitFor()
+    assert.deepEqual(await measure(), reading, '展开校对工具不应移动正文')
+    await page.keyboard.press('Escape')
+    await details.waitFor({ state: 'hidden' })
+
+    for (const width of [390, 320]) {
+      await page.setViewportSize({ width, height: 844 })
+      await frame()
+      assert(await noOverflow(), `${width}px 工具行不得引起页面横向溢出`)
+      await review.scrollIntoViewIfNeeded()
+      const controlsFit = await review.evaluate((el) => {
+        const bar = el.getBoundingClientRect()
+        const buttons = [...el.querySelectorAll('.publish-review__header button')]
+          .map((button) => button.getBoundingClientRect())
+        return buttons.length === 4 && buttons.every((button, index) => (
+          button.left >= bar.left && button.right <= bar.right && button.width > 0 &&
+          buttons.slice(0, index).every((other) => (
+            button.left >= other.right || button.right <= other.left || button.top >= other.bottom || button.bottom <= other.top
+          ))
+        ))
+      })
+      assert(controlsFit, `${width}px 预检、检测、校对及撤销按钮不应重叠或越出工具行`)
+    }
+    evidence.firstScreen = { reading, editing }
+  })
+
   await scenario('editor-space', async () => {
     const draft = [
       '# 视频号短视频 · AI 三秒给你一份方案，为什么你还是落不下去',
@@ -601,7 +738,13 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
     const measureEditor = () => editor.evaluate((el) => {
       const body = el.getBoundingClientRect()
       const viewport = el.closest('.preview__scroll').getBoundingClientRect()
-      return { width: body.width, visibleHeight: Math.min(innerHeight, viewport.bottom, body.bottom) - Math.max(0, viewport.top, body.top) }
+      const paper = el.closest('.preview-canvas').getBoundingClientRect()
+      return {
+        width: body.width,
+        paperWidth: paper.width,
+        gutterDifference: Math.abs((paper.left - viewport.left) - (viewport.right - paper.right)),
+        visibleHeight: Math.min(innerHeight, viewport.bottom, body.bottom) - Math.max(0, viewport.top, body.top),
+      }
     })
 
     await page.setViewportSize({ width: 1440, height: 722 })
@@ -610,28 +753,34 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
     await openEditor.click()
     assert.equal(await compatibility.count(), 0, '无警告的清单不应占用编辑区')
     assert(await note.evaluate((el) => Boolean(el.closest('.preview__scroll'))), '编辑时平台说明应随正文滚动')
-    // 发布预检条在编辑时也常驻预览顶部（约 50px），给「删掉内容后一键检测」留一个随手可点的入口。
     const split = await measureEditor()
-    assert(split.width >= 800 && split.visibleHeight >= 290, JSON.stringify(split))
-    assert((await source.boundingBox()).height >= 320, 'Markdown 编辑框高度不足')
+    const sourceHeight = (await source.boundingBox()).height
     await shot('after-split-1440x722')
+    const splitClipboard = await copyCurrentBody()
 
     await openFocus.click()
     assert(!(await topbar.isVisible()), '专注模式仍显示全局顶栏')
     const focus = await measureEditor()
-    assert(focus.width <= 920 && focus.visibleHeight >= 450, JSON.stringify(focus))
     await shot('after-focus-1440x722')
+    assert.equal(await copyCurrentBody(), splitClipboard, '画布宽度不应改变剪贴板富文本')
 
     await page.setViewportSize({ width: 390, height: 844 })
     await frame()
     assert(await noOverflow())
-    assert((await measureEditor()).visibleHeight >= 380, '窄屏专注正文高度不足')
+    const mobile = await measureEditor()
     await shot('after-focus-390x844')
     await exitFocus.click()
     assert(await topbar.isVisible())
     await page.getByRole('button', { name: '完成编辑', exact: true }).click()
     assert.equal(await compatibility.count(), 0, '完成编辑后不应恢复无警告的清单')
-    evidence.editorSpace = { split, focus }
+    evidence.editorSpace = { split, focus, mobile }
+    console.log('editor-space geometry:', evidence.editorSpace)
+    near(split.paperWidth, SPLIT_PAPER_WIDTH, '分栏正文不应横铺整栏')
+    assert(split.gutterDifference <= 1 && split.visibleHeight >= 480, `分栏画布没有居中或损失了可见高度：${JSON.stringify(split)}`)
+    assert(sourceHeight >= 320, 'Markdown 原稿框高度不足')
+    near(focus.paperWidth, DEFAULT_FOCUS_WIDTH, '专注画布默认阅读宽度')
+    assert(focus.gutterDifference <= 1 && focus.visibleHeight >= 575, `专注画布没有居中或损失了可见高度：${JSON.stringify(focus)}`)
+    assert(mobile.visibleHeight >= 500, `窄屏专注正文不足：${JSON.stringify(mobile)}`)
   })
 
   await scenario('focus-canvas-size', async () => {
@@ -655,7 +804,7 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
     await openFocus.click()
     await scroll.evaluate((el) => { el.scrollTop = 0 })
     const defaults = await canvasDimensions()
-    near(defaults.width, 920, '桌面默认画布宽度')
+    near(defaults.width, DEFAULT_FOCUS_WIDTH, '桌面默认画布宽度')
     await shot('focus-canvas-default-1440')
     const original = await copyCurrentBody()
     await view.press('Enter')
@@ -673,7 +822,7 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
     await page.mouse.move(track.x + track.width * 0.38, track.y + track.height / 2, { steps: 6 })
     await page.mouse.up()
     const selectedWidth = Number(await width.inputValue())
-    assert(selectedWidth > 320 && selectedWidth < 920, '拖动滑块没有缩窄画布')
+    assert(selectedWidth > 320 && selectedWidth < DEFAULT_FOCUS_WIDTH, '拖动滑块没有缩窄画布')
     near((await canvasDimensions()).width, selectedWidth, '拖动后实际宽度')
     await height.press('Home')
     assert((await canvasDimensions()).height < defaults.height * 0.65, '高度滑块没有减少滚动区占用')
@@ -698,6 +847,7 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
     assert.equal(await height.inputValue(), '50')
     await reset.click()
     assert.equal(await height.inputValue(), '100')
+    near((await canvasDimensions()).width, DEFAULT_FOCUS_WIDTH, '恢复默认应回到舒适阅读宽度')
     assert.equal((await canvasDimensions()).zoom, 1)
     await shot('focus-canvas-controls-1024')
     await page.setViewportSize({ width: 390, height: 640 })
@@ -732,7 +882,7 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
     await page.reload()
     await page.setViewportSize({ width: 1440, height: 722 })
     await openFocus.click()
-    near((await canvasDimensions()).width, 920, '非法本地尺寸应回退到默认值')
+    near((await canvasDimensions()).width, DEFAULT_FOCUS_WIDTH, '非法本地尺寸应回退到默认值')
     assert.equal((await canvasDimensions()).zoom, 1)
     await page.evaluate((key) => localStorage.removeItem(key), prefsKey)
   })
@@ -765,7 +915,7 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
     await page.keyboard.press('Tab')
     assert(await visibleOutline(openFocus), '专注入口未在普通编辑旁提供可见 Tab 焦点')
     await page.keyboard.press('Enter')
-    assert(await visibleOutline(editor), '键盘进入专注后缺少可见正文焦点')
+    assert(await hasEditorFocusGuide(), '键盘进入专注后缺少单侧焦点提示')
     await shot('23-keyboard-focus-1440')
     await selectIn(editor.locator('p').first(), 0, 2)
     const linkCommand = tools.getByRole('button', { name: /链接/ })
@@ -776,7 +926,7 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
     await link.press('Escape')
     assert(!(await link.isVisible()) && await exitFocus.isVisible(), '第一次 Escape 应只关闭链接表单')
     assert.equal((await selection()).text, '链接')
-    assert(await visibleOutline(editor))
+    assert(await hasEditorFocusGuide(), '关闭链接表单后应恢复正文焦点提示')
     // CDP cancellation removes its temporary composition span rather than restoring selected text.
     await selectIn(editor.locator('p').first(), 2)
     const cdp = await context.newCDPSession(page)

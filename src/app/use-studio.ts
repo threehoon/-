@@ -14,8 +14,9 @@ import type {
 import { DEFAULT_PLATFORM_ID, PLATFORMS } from '@/platforms/registry'
 import type { StudioPorts } from './ports'
 import { readMarkdownFile } from '@/features/source/import-markdown'
-import { censusOf, type ContentCensus } from '@/features/preview/content-census'
+import { censusOf, parseInertArticleHtml, type ContentCensus } from '@/features/preview/content-census'
 import { assessExternalLinkReview, reassessWarnings } from '@/features/preview/assess'
+import { compatibilityTargets } from '@/features/preview/issue-locations'
 import { canRestyleProjectedBody } from '@/core/markdown/project-draft'
 import { stripArticleSourceMarkers } from '@/core/render/source-markers'
 import { reviewPublishDocument, type PublishReviewResult } from '@/core/publish-review/review'
@@ -99,6 +100,33 @@ function isRemoteSource(raw: string): boolean {
 export function hasCopyableBody(document: RenderedDocument): boolean {
   // 空标签不算正文；分隔线等无文本节点仍是有效的富文本内容。
   return document.plainText.trim() !== '' || /<(?:hr|img)\b/.test(document.html)
+}
+
+function isCurrentBodyCopyRisk(warning: CompatWarning, plainText: string, body: Element | null): boolean {
+  const evidence = warning.copyEvidence
+  const richText = body?.textContent ?? ''
+  if (evidence && typeof evidence.text === 'string' && evidence.text !== '') {
+    if (evidence.kind === 'image-placeholder' || evidence.kind === 'visible-url') {
+      return plainText.includes(evidence.text) || richText.includes(evidence.text)
+    }
+    if (evidence.kind === 'removed-link') {
+      if (!body) return false
+      const locations = (warning.locations ?? []).flatMap((location) =>
+        location.kind === 'source' ? [{ kind: 'block', span: location.block } as const] : [])
+      return compatibilityTargets(body, locations).ranges.some((range) => range.toString().includes(evidence.text))
+    }
+  }
+
+  // 排版结果可以来自已保存的旧版本草稿。只用旧渲染器明确标注的事实兜底，
+  // 不把「后台可能不保留」等无补插标记的提醒当作已知丢图。
+  if (warning.kind === 'image' && /已(?:在原位置插入|转为)补插标记/u.test(warning.message)) {
+    return plainText.includes('［图片补插位：') || richText.includes('［图片补插位：')
+  }
+  if (warning.kind !== 'link' || !warning.message.includes('网址仍在正文')) return false
+  const url = /^原地址：(https?:\/\/.+?)。发布前/u.exec(warning.action)?.[1]
+  if (!url) return false
+  const short = /^https?:\/\/(www\..+)/i.exec(url)?.[1]
+  return plainText.includes(url) || (short !== undefined && plainText.includes(short))
 }
 
 function revokeObjectUrl(url: string): void {
@@ -410,19 +438,34 @@ export function useStudio(ports: StudioPorts): StudioApi {
 
       const review = reviewPublishDocument(document)
       const { capabilities, name } = platformOf(platform)
-      const warnings = [...previewWarnings, ...reassessWarnings(document.warnings, document.html, capabilities), ...assessExternalLinkReview(review)]
+      const label = kind === 'title' ? '标题' : '正文'
       const notices: string[] = []
-      if (warnings.length > 0) {
-        const examples = [...new Set(warnings.map(({ message }) => message))].slice(0, 2)
-        notices.push(`${name}兼容性提示（${warnings.length} 项）：\n${examples.join('\n')}\n详情请查看兼容性清单。`)
+      if (kind === 'body') {
+        // 表格的纯文本可能不含补插标记；富文本也需要核对。外链文字限原块，
+        // 避免删掉链接后另一段同名文字触发旧提醒。搜狐外链由发布预检统一提示。
+        const body = document.warnings.length ? parseInertArticleHtml(document.html) : null
+        const risks = [
+          ...previewWarnings,
+          ...reassessWarnings(document.warnings, document.html, capabilities)
+            .filter((warning) => isCurrentBodyCopyRisk(warning, payload.plainText, body)),
+        ]
+        if (risks.length > 0) {
+          const examples = [...new Set(risks.map(({ message, action }) => `${message}\n${action}`))].slice(0, 2)
+          notices.push(`${name}兼容性提示（${risks.length} 项）：\n${examples.join('\n')}\n详情与位置请查看「兼容性清单」。`)
+        }
       }
       if (review.status === 'unavailable') {
         notices.push(`当前成稿未能完成${name}发布预检，请先人工核对平台规则。`)
-      } else if (review.findings.length > 0) {
-        notices.push(`当前成稿发现 ${review.findings.length} 项疑似风险，可能不符合${name}的发布规则。请先查看「发布预检」并核对。`)
+      } else {
+        // 同一字句可能命中多条规则；确认框只计一次，完整规则仍在预检详情。
+        const locations = new Set(review.findings
+          .filter(({ unit }) => kind === 'title' ? unit === -1 : unit >= 0)
+          .map(({ unit, start, end }) => `${unit}:${start}:${end}`))
+        if (locations.size > 0) {
+          notices.push(`当前${label}发现 ${locations.size} 项疑似风险，可能不符合${name}的发布规则。请先查看「发布预检」并核对。`)
+        }
       }
       if (notices.length > 0) {
-        const label = kind === 'title' ? '标题' : '正文'
         if (!window.confirm(`${notices.join('\n\n')}\n\n仍要复制${label}吗？本提示不代表平台审核结论。`)) return
         if (snapshot !== stateRef.current) return
       }

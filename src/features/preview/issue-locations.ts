@@ -134,7 +134,8 @@ function wholeBlock(unit: BodyTextUnit): Range | null {
 }
 
 export function articleTitleElement(canvas: Element): Element | null {
-  return canvas.querySelector('#platform-article-title, .article-title')
+  return canvas.closest('.preview__scroll')?.querySelector('#platform-article-title')
+    ?? canvas.querySelector('#platform-article-title, .article-title')
 }
 
 export function selectTitleInput(input: HTMLInputElement, start: number, end: number, focus = true) {

@@ -77,6 +77,7 @@ export function PlatformTabs({
             className="platform-tab"
             type="button"
             role="tab"
+            title={platform.articleLabel}
             aria-selected={selected}
             aria-controls={panelId}
             tabIndex={selected ? 0 : -1}

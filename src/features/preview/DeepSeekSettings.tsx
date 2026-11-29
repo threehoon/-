@@ -128,7 +128,7 @@ export function DeepSeekSettings({ config, remembered, onSave, onClose }: Settin
         <label className="ai-settings__consent">
           <input type="checkbox" checked={consent} disabled={!allowed || testing}
             onChange={(event) => setConsent(event.currentTarget.checked)} />
-          <span>我同意仅在点击「AI 检查内容」时，将当前平台标题和正文纯文本发送给 DeepSeek。不发送图片、附件或原始 Markdown。</span>
+          <span>我同意仅在点击「运行 AI 检查」或「重新检查」时，将当前平台标题和正文纯文本发送给 DeepSeek。不发送图片、附件或原始 Markdown。</span>
         </label>
         {!lanHttp && <>
           <label className="ai-settings__consent">

@@ -75,15 +75,17 @@ try {
     await page.keyboard.press('Escape')
     await gallery.waitFor({ state: 'hidden' })
     const copyBody = button('复制正文')
-    if (!platform.table || !platform.code) {
-      const observed = page.waitForEvent('dialog')
-      const clicked = copyBody.click()
-      const dialog = await observed
-      await dialog.accept()
-      await clicked
-      assert.match(dialog.message(), /兼容性提示/u)
-    } else {
+    const prompts = []
+    const rejectUnexpected = (dialog) => {
+      prompts.push(dialog.message())
+      return dialog.dismiss()
+    }
+    page.on('dialog', rejectUnexpected)
+    try {
       await copyBody.click()
+      assert.deepEqual(prompts, [], `${platform.name}：只有表格或代码样式降级时不应拦截复制`)
+    } finally {
+      page.off('dialog', rejectUnexpected)
     }
     const clipboard = await page.evaluate(async () => {
       const [item] = await navigator.clipboard.read()

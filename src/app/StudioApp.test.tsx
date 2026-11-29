@@ -225,29 +225,36 @@ describe('工作台整页流程', () => {
     expect(container.textContent).toContain('浏览器没有完成自动复制')
   })
 
-  it.each(['标题', '正文'] as const)('风险稿复制%s需要逐次确认，取消不触发复制或手动兜底', async (label) => {
+  it.each([
+    { label: '标题', other: '正文', draft: '# 震惊！周末活动\n\n欢迎报名。', risk: '标题可能夸张或误导', copied: '震惊！周末活动' },
+    { label: '正文', other: '标题', draft: '# 周末活动\n\n欢迎报名。\n\n转发后领取资料。', risk: '正文第 2 个文字块', copied: '转发后领取资料。' },
+  ])('仅对预检命中的$label逐次确认，取消不触发复制或手动兜底', async ({ label, other, draft, risk, copied }) => {
     const copy = vi.spyOn(corePorts, 'copyRichText').mockImplementation(async ({ plainText }) => {
       await Promise.resolve()
       return { ok: false, reason: '测试拒绝剪贴板权限', manualText: plainText }
     })
     const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true).mockReturnValueOnce(false)
     renderApp()
-    typeSource('# 周末活动\n\n欢迎报名。\n\n转发后领取资料。')
+    typeSource(draft)
     await typesetWithShortcut()
     expect(queryText('.publish-review__status')).toBe('发现 1 项疑似风险')
-    expect(queryText('.publish-review__findings')).toContain('正文第 2 个文字块')
+    expect(queryText('.publish-review__findings')).toContain(risk)
+    copy.mockResolvedValueOnce({ ok: true, mode: 'rich-text' })
+    act(() => buttonByText(`复制${other}`).click())
+    await flush()
+    expect(confirm).not.toHaveBeenCalled()
+    expect(copy).toHaveBeenCalledOnce()
+    copy.mockClear()
+
     const action = () => act(() => buttonByText(`复制${label}`).click())
     action()
     expect(confirm).toHaveBeenLastCalledWith(expect.stringContaining(`仍要复制${label}吗？`))
     expect(copy).not.toHaveBeenCalled()
     expect(container.querySelector('.manual-copy')).toBeNull()
-
     action()
     await flush()
     expect(copy).toHaveBeenCalledTimes(1)
-    const copiedText = copy.mock.calls[0]?.[0].plainText
-    if (label === '标题') expect(copiedText).toBe('周末活动')
-    else expect(copiedText).toContain('转发后领取资料。')
+    expect(copy.mock.calls[0]?.[0].plainText).toContain(copied)
     expect(queryText('.manual-copy__title')).toContain(`手动复制${label}`)
     act(() => buttonByText('关闭手动复制').click())
     action()
@@ -256,32 +263,156 @@ describe('工作台整页流程', () => {
     expect(container.querySelector('.manual-copy')).toBeNull()
   })
 
-  it.each(['标题', '正文'] as const)('百家号有外链兼容性提示时，未打开清单也须逐次确认复制%s', async (label) => {
+  it('百家号的明文网址仍在正文时，未打开兼容清单也只确认正文', async () => {
     const copy = vi.spyOn(corePorts, 'copyRichText').mockResolvedValue({ ok: true, mode: 'rich-text' })
     const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true).mockReturnValueOnce(false)
     renderApp()
     typeSource('# 活动报道\n\n媒体来源：<https://example.test/story>')
     await typesetWithShortcut()
-    act(() => container.querySelector<HTMLButtonElement>('[id$="-baijiahao"]')?.click())
-    expect(queryText('.compat__summary')).toContain('复制前需确认')
+    act(() => document.getElementById('platform-tab-baijiahao')?.click())
+    expect(queryText('.compat__message')).toContain('网址仍在正文')
     expect(queryText('.publish-review__status')).toBe('本地未发现疑似风险')
-    const action = () => act(() => buttonByText(`复制${label}`).click())
+    act(() => buttonByText('复制标题').click())
+    await flush()
+    expect(confirm).not.toHaveBeenCalled()
+    expect(copy).toHaveBeenCalledWith(expect.objectContaining({ plainText: '活动报道' }))
+    copy.mockClear()
+
+    const action = () => act(() => buttonByText('复制正文').click())
     action()
     expect(confirm).toHaveBeenLastCalledWith(expect.stringMatching(/百家号兼容性提示.*网址仍在正文/su))
-    expect(confirm).toHaveBeenLastCalledWith(expect.stringContaining(`仍要复制${label}吗？`))
+    expect(confirm).toHaveBeenLastCalledWith(expect.stringContaining('仍要复制正文吗？'))
     expect(copy).not.toHaveBeenCalled()
     expect(container.querySelector('.manual-copy')).toBeNull()
     action()
     await flush()
     expect(copy).toHaveBeenCalledOnce()
-    expect(copy.mock.calls[0]?.[0].plainText).toContain(label === '正文' ? 'https://example.test/story' : '活动报道')
+    expect(copy.mock.calls[0]?.[0].plainText).toContain('https://example.test/story')
     action()
     expect(confirm).toHaveBeenCalledTimes(3)
     expect(copy).toHaveBeenCalledOnce()
   })
 
-  it('图片预览失败和发布预检风险合并为一次确认，取消时不访问剪贴板', async () => {
+  it('删掉百家号的明文网址后，复制正文不再被源稿兼容提示打断', async () => {
+    const copy = vi.spyOn(corePorts, 'copyRichText').mockResolvedValue({ ok: true, mode: 'rich-text' })
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    renderApp()
+    typeSource('# 活动报道\n\n媒体来源：<https://example.test/story>\n\n参考社区周报。')
+    await typesetWithShortcut()
+    act(() => document.getElementById('platform-tab-baijiahao')?.click())
+    act(() => buttonByText('编辑正文').click())
+    const paragraph = container.querySelector('.article[contenteditable] p')
+    if (!paragraph) throw new Error('找不到网址所在段落')
+    act(() => {
+      paragraph.textContent = '媒体来源：社区简报。'
+      paragraph.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    expect(queryText('.compat__message')).toContain('已取消外链的点击功能')
+    act(() => buttonByText('复制正文').click())
+    await flush()
+    expect(confirm).not.toHaveBeenCalled()
+    expect(copy).toHaveBeenCalledOnce()
+    expect(copy.mock.calls[0]?.[0].plainText).toContain('社区周报')
+  })
+
+  it('百家号正文丢失外链地址时确认，删除链接文字后不误报另一段相同文字', async () => {
+    const copy = vi.spyOn(corePorts, 'copyRichText').mockResolvedValue({ ok: true, mode: 'rich-text' })
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    renderApp()
+    typeSource('# 活动报道\n\n参考[**完整报告**](https://example.test/story)。\n\n完整报告已经归档。')
+    await typesetWithShortcut()
+    act(() => document.getElementById('platform-tab-baijiahao')?.click())
+    expect(queryText('.publish-review__status')).toBe('本地未发现疑似风险')
+    act(() => buttonByText('复制标题').click())
+    await flush()
+    expect(confirm).not.toHaveBeenCalled()
+    copy.mockClear()
+    act(() => buttonByText('复制正文').click())
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('只保留链接文字'))
+    expect(copy).not.toHaveBeenCalled()
+    confirm.mockClear()
+    act(() => buttonByText('编辑正文').click())
+    const paragraph = container.querySelector('.article[contenteditable] p')
+    if (!paragraph) throw new Error('找不到链接所在段落')
+    act(() => {
+      paragraph.textContent = '参考档案。'
+      paragraph.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    act(() => buttonByText('复制正文').click())
+    await flush()
+    expect(confirm).not.toHaveBeenCalled()
+    expect(copy.mock.calls[0]?.[0].plainText).toContain('完整报告已经归档')
+  })
+
+  it('搜狐号外链同时出现在两个详情面板时，正文复制只提示一次发布风险', async () => {
     const copy = vi.spyOn(corePorts, 'copyRichText')
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    renderApp()
+    typeSource('# 活动报道\n\n媒体来源：<https://example.test/story>')
+    await typesetWithShortcut()
+    act(() => document.getElementById('platform-tab-sohu')?.click())
+    expect(queryText('.compat__message')).toContain('正文仍有站外链接或明文网址')
+    expect(queryText('.publish-review__status')).toBe('发现 1 项疑似风险')
+    act(() => buttonByText('复制正文').click())
+    expect(confirm).toHaveBeenCalledOnce()
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('1 项疑似风险'))
+    expect(confirm).not.toHaveBeenCalledWith(expect.stringContaining('兼容性提示'))
+    expect(copy).not.toHaveBeenCalled()
+  })
+
+  it('同一正文片段命中多条发布规则时只计一次，不合并其他位置的风险', async () => {
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    renderApp()
+    typeSource('# 活动报道\n\n微信号：public123\n\n这个方法保证盈利。')
+    await typesetWithShortcut()
+    act(() => document.getElementById('platform-tab-sohu')?.click())
+    expect(queryText('.publish-review__status')).toBe('发现 3 项疑似风险')
+    act(() => buttonByText('复制正文').click())
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('2 项疑似风险'))
+  })
+
+  it('未配对图有补插位置和操作提示，只在复制正文时确认', async () => {
+    const copy = vi.spyOn(corePorts, 'copyRichText').mockResolvedValue({ ok: true, mode: 'rich-text' })
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true)
+    renderApp()
+    typeSource('# 活动报道\n\n第一段。\n\n![待配对图](./待配对.png)')
+    await typesetWithShortcut()
+    expect(container.querySelector('.article img')).toBeNull()
+    expect(queryText('.article')).toContain('［图片补插位：待配对图')
+    const locate = container.querySelector('.compat__item button[aria-label^="定位"]')
+    expect(locate?.getAttribute('aria-label')).toContain('没有与本地文件配对')
+    expect(queryText('.compat__action')).toContain('于标记处手动插入图片')
+    act(() => buttonByText('复制标题').click())
+    await flush()
+    expect(confirm).not.toHaveBeenCalled()
+    expect(copy).toHaveBeenCalledOnce()
+    act(() => buttonByText('复制正文').click())
+    expect(confirm).toHaveBeenLastCalledWith(expect.stringMatching(/没有与本地文件配对.*于标记处手动插入图片.*兼容性清单.*仍要复制正文吗/su))
+    expect(copy).toHaveBeenCalledOnce()
+    act(() => buttonByText('复制正文').click())
+    await flush()
+    expect(copy).toHaveBeenCalledTimes(2)
+  })
+
+  it('表格中的未配对图只在富文本含补插标记时也需要确认', async () => {
+    const copy = vi.spyOn(corePorts, 'copyRichText').mockResolvedValue({ ok: true, mode: 'rich-text' })
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true)
+    renderApp()
+    typeSource('# 活动报道\n\n| 实物照片 |\n| --- |\n| ![待配对图](./a&b.png) |')
+    await typesetWithShortcut()
+    act(() => document.getElementById('platform-tab-zhihu')?.click())
+    expect(queryText('.article td')).toContain('［图片补插位：待配对图')
+    act(() => buttonByText('复制正文').click())
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('于标记处手动插入图片'))
+    expect(copy).not.toHaveBeenCalled()
+    act(() => buttonByText('复制正文').click())
+    await flush()
+    expect(copy.mock.calls[0]?.[0].html).toContain('［图片补插位：待配对图')
+    expect(copy.mock.calls[0]?.[0].plainText).not.toContain('［图片补插位：')
+  })
+
+  it('图片预览失败和发布预检风险合并为一次确认，取消时不访问剪贴板', async () => {
+    const copy = vi.spyOn(corePorts, 'copyRichText').mockResolvedValue({ ok: true, mode: 'rich-text' })
     const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
     renderApp()
     typeSource('# 活动通知\n\n转发后领取资料。\n\n![媒体图](https://example.test/photo.png)')
@@ -289,11 +420,45 @@ describe('工作台整页流程', () => {
     act(() => {
       container.querySelector('.article img')?.dispatchEvent(new Event('error'))
     })
+    expect(container.querySelector('.compat__item button[aria-label^="定位"]')?.getAttribute('aria-label')).toContain('预览图片「媒体图」加载失败')
+    act(() => buttonByText('复制标题').click())
+    await flush()
+    expect(confirm).not.toHaveBeenCalled()
+    expect(copy).toHaveBeenCalledOnce()
+    copy.mockClear()
     act(() => buttonByText('复制正文').click())
     expect(confirm).toHaveBeenCalledOnce()
     expect(confirm).toHaveBeenLastCalledWith(expect.stringContaining('预览图片「媒体图」加载失败'))
+    expect(confirm).toHaveBeenLastCalledWith(expect.stringContaining('原位置手动补插'))
     expect(confirm).toHaveBeenLastCalledWith(expect.stringContaining('可能不符合微信公众号的发布规则'))
     expect(copy).not.toHaveBeenCalled()
+  })
+
+  it('已输出的图片只有潜在后台差异时，保留提示但正文直接复制', async () => {
+    const actualTypeset = corePorts.typeset.bind(corePorts)
+    vi.spyOn(corePorts, 'typeset').mockImplementationOnce((...args) => {
+      const report = actualTypeset(...args)
+      return { ...report, results: report.results.map((entry) => {
+        if (entry.platform !== 'wechat' || !entry.outcome.ok) return entry
+        const { document } = entry.outcome
+        // Simulate an advisory about external paste behavior without modifying the rendered image.
+        const advisory = {
+          id: 'image-target-advisory', kind: 'image', severity: 'blocker',
+          message: '图片已输出，目标编辑器可能不保留。', action: '粘贴后核对图片。', excerpt: '媒体图',
+        } as const
+        return { ...entry, outcome: { ...entry.outcome, document: { ...document, warnings: [...document.warnings, advisory] } } }
+      }) }
+    })
+    const copy = vi.spyOn(corePorts, 'copyRichText').mockResolvedValue({ ok: true, mode: 'rich-text' })
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    renderApp()
+    typeSource('# 活动报道\n\n![媒体图](https://example.test/photo.png)')
+    await typesetWithShortcut()
+    expect(queryText('.compat__message')).toContain('目标编辑器可能不保留')
+    act(() => buttonByText('复制正文').click())
+    await flush()
+    expect(confirm).not.toHaveBeenCalled()
+    expect(copy.mock.calls[0]?.[0].html).toContain('<img')
   })
 
   it('重排失败时明确把仍可复制的风险结果标为上次成稿', async () => {
@@ -310,14 +475,14 @@ describe('工作台整页流程', () => {
     expect(confirm).toHaveBeenCalledWith(expect.stringContaining('可能不符合微信公众号的发布规则'))
   })
 
-  it('复制时预检未完成也先提醒，取消不访问剪贴板', async () => {
+  it.each(['标题', '正文'] as const)('复制%s时预检未完成也先提醒，取消不访问剪贴板', async (label) => {
     const copy = vi.spyOn(corePorts, 'copyRichText')
     const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
     renderApp()
     typeSource('# 周末活动\n\n欢迎报名。')
     await typesetWithShortcut()
     vi.spyOn(document, 'createElement').mockImplementationOnce(() => { throw new Error('无法检查正文') })
-    act(() => buttonByText('复制正文').click())
+    act(() => buttonByText(`复制${label}`).click())
     expect(confirm).toHaveBeenCalledWith(expect.stringContaining('未能完成微信公众号发布预检'))
     expect(copy).not.toHaveBeenCalled()
   })
@@ -403,7 +568,9 @@ describe('工作台整页流程', () => {
       .mockResolvedValueOnce(reply([]))
       .mockImplementation(() => Promise.resolve(reply([{ block: 0, quote: '自已', problem: '错别字', suggestion: '自己' }])))
     vi.stubGlobal('fetch', fetchAi)
-    act(() => buttonByText('AI 检查内容').click())
+    act(() => buttonByText('校对工具').click())
+    expect(fetchAi).not.toHaveBeenCalled()
+    act(() => buttonByText('配置 DeepSeek').click())
     expect(fetchAi).not.toHaveBeenCalled()
     const key = container.querySelector<HTMLInputElement>('#deepseek-key')
     if (!key) throw new Error('找不到 API Key 字段')
@@ -432,7 +599,9 @@ describe('工作台整页流程', () => {
     act(() => container.querySelector<HTMLButtonElement>('.publish-review__findings button')?.click())
     const title = titleField()
     expect(title.value.slice(title.selectionStart ?? 0, title.selectionEnd ?? 0)).toBe('保证盈利')
-    act(() => buttonByText('AI 检查内容').click())
+    act(() => buttonByText('校对工具').click())
+    expect(fetchAi).toHaveBeenCalledOnce()
+    act(() => buttonByText('运行 AI 检查').click())
     await flush()
     expect(fetchAi).toHaveBeenCalledTimes(2)
     expect(queryText('.content-check__list')).toContain('自已')
@@ -458,14 +627,16 @@ describe('工作台整页流程', () => {
       if (!button) throw new Error('找不到校对标题结果')
       act(() => button.click())
     }
-    await enableDeepSeek()
-    act(() => buttonByText('AI 检查内容').click())
+    const fetchAi = await enableDeepSeek()
+    act(() => buttonByText('校对工具').click())
+    act(() => buttonByText('运行 AI 检查').click())
     await flush()
     act(() => buttonByText('编辑正文').click())
     locateTitle()
     expect(titleField().value.slice(titleField().selectionStart ?? 0, titleField().selectionEnd ?? 0)).toBe('自已')
-    act(() => buttonByText('AI 检查内容').click())
+    act(() => buttonByText('查看全部').click())
     await flush()
+    expect(fetchAi).toHaveBeenCalledTimes(2)
     act(() => buttonByText('完成编辑').click())
     locateTitle()
     expect(container.querySelector('.content-check__notice')).toBeNull()
@@ -845,6 +1016,25 @@ describe('工作台整页流程', () => {
     expect(confirm).not.toHaveBeenCalled()
     expect(copy).toHaveBeenCalledOnce()
     expect(copy.mock.calls[0]?.[0].html).not.toContain('<img')
+  })
+
+  it.each([
+    { label: '标题', body: '| 项目 | 数量 |\n| --- | --- |\n| 苹果 | 两个 |', warning: '表格样式不再保留', copied: '图文样稿' },
+    { label: '正文', body: '##### 小标题\n\n可复制的正文。', warning: '已转为加粗小标题', copied: '小标题' },
+  ])('头条号仅有样式降级时直接复制$label，但保留兼容详情', async ({ label, body, warning, copied }) => {
+    const copy = vi.spyOn(corePorts, 'copyRichText').mockResolvedValue({ ok: true, mode: 'rich-text' })
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    renderApp()
+    typeSource(`# 图文样稿\n\n${body}`)
+    await typesetWithShortcut()
+    act(() => document.getElementById('platform-tab-toutiao')?.click())
+    expect(queryText('.compat__message')).toContain(warning)
+    act(() => buttonByText(`复制${label}`).click())
+    await flush()
+    expect(confirm).not.toHaveBeenCalled()
+    expect(copy).toHaveBeenCalledOnce()
+    expect(copy.mock.calls[0]?.[0].plainText).toContain(copied)
+    expect(queryText('.compat__summary')).not.toContain('复制前需确认')
   })
 
   it('无警告的成稿不占用提示空间，可直接复制正文', async () => {

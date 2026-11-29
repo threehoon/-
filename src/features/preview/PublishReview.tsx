@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useRef, useState, type ReactNode } from 'react'
 import { clipExcerpt, formatClock } from '@/app/text'
 import { Icon } from '@/components/Icon'
 import { getPublishPolicy, PUBLISH_POLICY_CHECKED_ON, PUBLISH_RULES } from '@/core/publish-review/policies'
@@ -14,6 +14,8 @@ interface PublishReviewProps {
   readonly status: StudioStatus
   readonly result: PublishReviewResult | null
   readonly failed: boolean
+  readonly proofingAction?: ReactNode
+  readonly draftAction?: ReactNode
 }
 
 /**
@@ -58,7 +60,7 @@ function findingKey(finding: PublishFinding): string {
   return `${finding.rule}-${finding.location}-${finding.start}`
 }
 
-export function PublishReview({ platform, status, result, failed }: PublishReviewProps) {
+export function PublishReview({ platform, status, result, failed, proofingAction, draftAction }: PublishReviewProps) {
   const policy = getPublishPolicy(platform.id)
   const panel = useRef<HTMLElement>(null)
   const details = useRef<HTMLElement>(null)
@@ -161,6 +163,8 @@ export function PublishReview({ platform, status, result, failed }: PublishRevie
           <Icon name="refresh" />
           一键检测
         </button>
+        {proofingAction ? <div className="publish-review__proofing">{proofingAction}</div> : null}
+        {draftAction ? <div className="publish-review__draft">{draftAction}</div> : null}
       </div>
       {blockReason === null ? null : (
         <p className="publish-review__check publish-review__check--bar" data-tone="warn" id="publish-review-block">{blockReason}</p>

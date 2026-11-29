@@ -87,8 +87,9 @@ export function CopyActions({
 }: CopyActionsProps) {
   const reason = copyBlockReason ?? titleBlockReason
   const separateTitleReason = copyBlockReason !== null && titleBlockReason !== null && copyBlockReason !== titleBlockReason
+  const copied = copyNotice?.platform === platform.id ? copyNotice : null
   return (
-    <div className="action-bar">
+    <div className="action-bar" data-copy-ready={copyBlockReason === null || titleBlockReason === null}>
       <div className="action-bar__buttons">
         {focused ? (
           <div className="action-bar__identity">
@@ -96,51 +97,59 @@ export function CopyActions({
             {draftStatus}
           </div>
         ) : null}
-        <button
-          hidden={focused}
-          className="btn btn--secondary"
-          type="button"
-          onClick={onCopyTitle}
-          disabled={titleBlockReason !== null}
-          aria-describedby={titleBlockReason === null ? undefined : separateTitleReason ? 'title-copy-block-reason' : COPY_BLOCK_REASON_ID}
-        >
-          复制标题
-        </button>
-        <button
-          className="btn btn--primary"
-          type="button"
-          onClick={onCopyBody}
-          disabled={copyBlockReason !== null}
-          aria-describedby={copyBlockReason === null ? undefined : COPY_BLOCK_REASON_ID}
-        >
-          <Icon name="copy" />
-          复制正文
-        </button>
-        {focused ? null : editAction}
-        {focusAction}
-        {templateAction}
-        {linkAction}
-        <a
-          hidden={focused}
-          className="btn btn--ghost"
-          href={platform.entryUrl}
-          target="_blank"
-          rel="noreferrer"
-          aria-label={platform.id === 'sohu'
-            ? '在新窗口打开搜狐号创作中心（需登录）'
-            : `在新窗口打开${platform.name}的${platform.articleLabel}编辑器（需要登录后粘贴）`}
-        >
-          {platform.id === 'sohu' ? '打开创作中心' : '打开平台'}
-          <Icon name="external" />
-        </a>
-        {focused ? null : <PublishLinks />}
+        <div className="action-bar__delivery">
+          <button
+            className="btn btn--primary action-bar__copy"
+            type="button"
+            onClick={onCopyBody}
+            disabled={copyBlockReason !== null}
+            aria-label="复制正文"
+            aria-describedby={copyBlockReason === null ? undefined : COPY_BLOCK_REASON_ID}
+            data-copied={copied?.kind === 'body' ? true : undefined}
+            title={copied?.kind === 'body' ? copied.message : undefined}
+          >
+            <Icon name="copy" />
+            <span>复制正文</span>
+          </button>
+          <button
+            className="btn btn--secondary action-bar__copy"
+            type="button"
+            onClick={onCopyTitle}
+            disabled={titleBlockReason !== null}
+            aria-label="复制标题"
+            aria-describedby={titleBlockReason === null ? undefined : separateTitleReason ? 'title-copy-block-reason' : COPY_BLOCK_REASON_ID}
+            data-copied={copied?.kind === 'title' ? true : undefined}
+            title={copied?.kind === 'title' ? copied.message : undefined}
+          >
+            <span>复制标题</span>
+          </button>
+          <a
+            hidden={focused}
+            className="btn btn--ghost"
+            href={platform.entryUrl}
+            target="_blank"
+            rel="noreferrer"
+            aria-label={platform.id === 'sohu'
+              ? '在新窗口打开搜狐号创作中心（需登录）'
+              : `在新窗口打开${platform.name}的${platform.articleLabel}编辑器（需要登录后粘贴）`}
+          >
+            {platform.id === 'sohu' ? '打开创作中心' : '打开平台'}
+            <Icon name="external" />
+          </a>
+          <p className="copy-status visually-hidden" role="status" aria-live="polite">
+            {copied?.message ?? ''}
+          </p>
+        </div>
+        <div className="action-bar__utilities">
+          {focused ? null : editAction}
+          {focusAction}
+          {templateAction}
+          {linkAction}
+          {focused ? null : <PublishLinks />}
+        </div>
       </div>
 
       {linkError ? <p className="live-link-note" role="alert">{linkError}</p> : null}
-
-      <p className="copy-status" role="status" aria-live="polite">
-        {copyNotice?.message ?? ''}
-      </p>
 
       {reason === null ? null : (
         <p className="action-bar__reason" id={COPY_BLOCK_REASON_ID}>

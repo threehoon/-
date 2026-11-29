@@ -318,13 +318,15 @@ export function StudioApp({ api }: { readonly api: StudioApi }) {
                   onDismissManual={api.dismissManualCopy}
                 />
               )}
-              publishReview={(
+              renderPublishReview={(proofingAction, draftAction) => (
                 <PublishReview
                   key={`${platform.id}:${state.generation}`}
                   platform={platform}
                   status={api.status}
                   result={api.publishReview}
                   failed={api.failure !== null || state.typesetFailure !== null}
+                  proofingAction={proofingAction}
+                  draftAction={draftAction}
                 />
               )}
               compatibilityWarnings={warnings}

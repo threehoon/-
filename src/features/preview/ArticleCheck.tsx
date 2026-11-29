@@ -6,7 +6,8 @@ import { articleTextUnits, contentFindingElement, contentRange, rangeOf, type Co
 import { compatibilityTargets, locateRange, outcomeRange, selectTitleInput } from './issue-locations'
 import { checkAgainstBaseline } from './content-baseline'
 import { censusOf, type ContentCensus } from './content-census'
-import { ARTICLE_CHECK_DETAILS_ID, ARTICLE_CHECK_FORM_ID } from './panel-ids'
+import { ARTICLE_CHECK_DETAILS_ID } from './panel-ids'
+import { Icon } from '@/components/Icon'
 import { InspectionPopover } from './InspectionPopover'
 import { checkBlocks, requestDeepSeek, type DeepSeekConfig } from './deepseek-check'
 import { aiTarget, matchDeepSeekIssues, rebaseAiAnchors, sameCheckText, type AiAnchor, type AiTarget } from './deepseek-findings'
@@ -67,9 +68,16 @@ function imageSelector(image: HTMLImageElement, article: Element): string {
   return ['#platform-article', ...levels].join(' > ')
 }
 
-export function ArticleCheck({ enabled, inEditor, warnings, baseline, config, onOpenSettings, locatorHost, bodyHtml, titleText }: {
+export function ProofingToolsButton({ disabled = false }: { readonly disabled?: boolean }) {
+  return (
+    <button className="btn btn--ghost btn--small" type="button" popoverTarget={ARTICLE_CHECK_DETAILS_ID} disabled={disabled}>
+      校对工具 <Icon name="chevron" size={14} />
+    </button>
+  )
+}
+
+export function ArticleCheck({ enabled, warnings, baseline, config, onOpenSettings, locatorHost, bodyHtml, titleText }: {
   readonly enabled: boolean
-  readonly inEditor: boolean
   readonly warnings: readonly CompatWarning[]
   readonly baseline: ContentCensus | null
   readonly config?: DeepSeekConfig | null
@@ -78,9 +86,8 @@ export function ArticleCheck({ enabled, inEditor, warnings, baseline, config, on
   readonly bodyHtml: string
   readonly titleText: string | null
 }) {
-  const panel = useRef<HTMLFormElement>(null)
-  // The browser supports an invoker for imperative popovers; the bundled DOM types only declare the older signature.
-  const details = useRef<HTMLElement & { showPopover(options: { source: HTMLElement }): void }>(null)
+  const panel = useRef<HTMLDivElement>(null)
+  const details = useRef<HTMLElement>(null)
   const imageRules = useRef<HTMLStyleElement>(null)
   const returnButton = useRef<HTMLButtonElement>(null)
   const pending = useRef<AbortController | null>(null)
@@ -261,10 +268,12 @@ export function ArticleCheck({ enabled, inEditor, warnings, baseline, config, on
     setAiIndex(index)
     const scroll = root.closest<HTMLElement>('.preview__scroll')
     const review = scroll?.querySelector<HTMLElement>(':scope > .publish-review')
+    const delivery = scroll?.closest('.panel--preview')?.querySelector<HTMLElement>('.action-bar__delivery')
+    const deliveryInset = delivery && getComputedStyle(delivery).position === 'sticky' ? delivery.offsetHeight : 0
     // The locator is outside the desktop scroller; on narrow layouts it sticks to the page.
     const inset = scroll && scroll.scrollHeight > scroll.clientHeight
       ? review && getComputedStyle(review).position === 'sticky' ? review.offsetHeight : 0
-      : locatorHost?.offsetHeight ?? 0
+      : (locatorHost?.offsetHeight ?? 0) + deliveryInset
     if (target?.unit.element instanceof HTMLInputElement) {
       if (fromList) details.current?.hidePopover?.()
       selectTitleInput(target.unit.element, target.start, target.end, fromList)
@@ -279,39 +288,22 @@ export function ArticleCheck({ enabled, inEditor, warnings, baseline, config, on
   }
 
   return (
-    <form ref={panel} id={ARTICLE_CHECK_FORM_ID} className="content-check" aria-label="内容检查" onSubmit={(event) => {
-      event.preventDefault()
-      const submitter = event.nativeEvent.submitter
-      if (!enabled || !(submitter instanceof HTMLButtonElement)) return
-      const local = submitter.value === 'local'
-      if (!local && !config) {
-        onOpenSettings?.()
-        return
-      }
-      if (details.current?.showPopover && !details.current.matches(':popover-open')) {
-        details.current.showPopover({ source: submitter })
-      }
-      if (local) runLocalCheck()
-      else if (!aiStatus) void runAiCheck()
-    }}>
+    <div ref={panel} className="content-check">
       <style ref={imageRules} />
-      {inEditor ? null : (
-        <div className="content-check__actions content-check__actions--preview">
-          <button className="btn btn--secondary btn--small" type="submit" aria-controls={ARTICLE_CHECK_DETAILS_ID}
-            disabled={!enabled || !onOpenSettings}>AI 检查内容</button>
-          {baseline ? <button className="btn btn--ghost btn--small" type="submit" value="local"
-            aria-controls={ARTICLE_CHECK_DETAILS_ID} disabled={!enabled}>本地比对</button> : null}
-        </div>
-      )}
       {locatorHost && aiRows.length ? createPortal(
         <div className="ai-locator" role="group" aria-label="AI 定位导航"
           data-title-current={current?.title && aiPrecision[aiIndex] !== 'unavailable' ? true : undefined}>
           <div className="ai-locator__context" role="status">
             <strong>AI 定位 · {current ? `第 ${aiIndex + 1} / ${aiRows.length} 处` : `共 ${aiRows.length} 处`}</strong>
             {current ? (
-              <span title={`${current.original} · ${current.detail ?? current.advice}`}>
-                {current.title ? '标题' : '正文'} · {clipExcerpt(current.original)}
-              </span>
+              <>
+                <span className="ai-locator__excerpt" title={current.original}>
+                  {current.title ? '标题' : '正文'} · {clipExcerpt(current.original)}
+                </span>
+                <span className="ai-locator__suggestion" title={current.detail ?? current.advice}>
+                  {current.detail ?? current.advice}
+                </span>
+              </>
             ) : null}
           </div>
           <div className="ai-locator__actions">
@@ -321,6 +313,9 @@ export function ArticleCheck({ enabled, inEditor, warnings, baseline, config, on
               onClick={() => locateAi(Math.max(0, aiIndex))}>{current ? '回到此处' : '定位首处'}</button>
             <button className="btn btn--ghost btn--small" type="button" aria-disabled={!current || aiIndex >= aiRows.length - 1}
               onClick={() => { if (current) locateAi(aiIndex + 1) }}>下一处</button>
+            <button className="btn btn--ghost btn--small" type="button" popoverTarget={ARTICLE_CHECK_DETAILS_ID}>
+              查看全部 {aiRows.length} 条
+            </button>
           </div>
           {notice ? <p className="ai-locator__notice" role="status">{notice}</p> : null}
         </div>, locatorHost,
@@ -328,12 +323,19 @@ export function ArticleCheck({ enabled, inEditor, warnings, baseline, config, on
       <InspectionPopover id={ARTICLE_CHECK_DETAILS_ID} heading="内容检查详情" panelRef={details}>
         {aiStatus ? <p className="content-check__summary" role="status">{aiStatus}</p> : null}
         <div className="content-check__actions">
-          {busy ? <button className="btn btn--ghost btn--small" type="button" onClick={cancelAiCheck}>取消 AI 检查</button> : null}
-          {!busy && config ? (
-            <button className="btn btn--ghost btn--small" type="button" disabled={!enabled} onClick={() => void runAiCheck()}>
-              {aiStatus ? '重新检查' : '运行 AI 检查'}
+          {!config && onOpenSettings ? (
+            <button className="btn btn--ghost btn--small" type="button" disabled={!enabled} onClick={() => {
+              details.current?.hidePopover?.()
+              onOpenSettings()
+            }}>配置 DeepSeek</button>
+          ) : null}
+          {config ? (
+            <button className={`btn btn--small ${busy ? 'btn--ghost' : 'btn--secondary'}`} type="button"
+              disabled={!busy && !enabled} onClick={busy ? cancelAiCheck : () => void runAiCheck()}>
+              {busy ? '取消 AI 检查' : aiStatus ? '重新检查' : '运行 AI 检查'}
             </button>
           ) : null}
+          {baseline ? <button className="btn btn--ghost btn--small" type="button" disabled={!enabled} onClick={runLocalCheck}>本地比对</button> : null}
         </div>
         {aiRows.length ? <>
           <p className="content-check__summary">这批建议来自上次检查。改稿后可继续定位，不会自动复检。</p>
@@ -354,6 +356,6 @@ export function ArticleCheck({ enabled, inEditor, warnings, baseline, config, on
           ))}
         </ul> : null}
       </InspectionPopover>
-    </form>
+    </div>
   )
 }

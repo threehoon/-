@@ -177,7 +177,8 @@ export async function verifyDraftCheck({ browser, target, png }) {
     await page.goto(target.href)
     const source = page.locator('#source-markdown')
     const article = page.locator('#platform-article')
-    const check = page.getByRole('button', { name: 'AI 检查内容', exact: true })
+    const check = page.getByRole('button', { name: '校对工具', exact: true })
+    const standaloneCheck = page.getByRole('button', { name: 'AI 检查内容', exact: true })
     const findings = page.getByRole('list', { name: 'AI 检查结果' })
     const locator = page.getByRole('group', { name: 'AI 定位导航' })
     const previous = locator.getByRole('button', { name: '上一处' })
@@ -190,6 +191,20 @@ export async function verifyDraftCheck({ browser, target, png }) {
     const showChecks = async () => {
       if (await details.isHidden()) await check.click()
       await details.waitFor()
+    }
+    const openSetup = async () => {
+      await showChecks()
+      await details.getByRole('button', { name: '配置 DeepSeek', exact: true }).press('Enter')
+    }
+    const runCheck = async () => {
+      const before = requests.length
+      await showChecks()
+      assert.equal(requests.length, before, '打开校对工具不会发送稿件')
+      await details.getByRole('button', { name: '运行 AI 检查', exact: true }).press('Enter')
+    }
+    const compareLocally = async () => {
+      await showChecks()
+      await localCheck.click()
     }
     const recheck = async () => {
       await showChecks()
@@ -279,7 +294,8 @@ export async function verifyDraftCheck({ browser, target, png }) {
     }
 
     await typeset()
-    await check.click()
+    assert.equal(await standaloneCheck.count(), 0, '预览态不能默认显示「AI 检查内容」')
+    await openSetup()
     const settings = page.getByRole('dialog', { name: 'DeepSeek 校对设置' })
     const keyField = settings.getByLabel('API Key', { exact: true })
     const setupButton = settings.getByRole('button', { name: '启用 DeepSeek' })
@@ -320,7 +336,7 @@ export async function verifyDraftCheck({ browser, target, png }) {
     await page.keyboard.press('Escape')
     await settings.waitFor({ state: 'hidden' })
     assert.equal(await check.evaluate((el) => document.activeElement === el), true)
-    await check.click()
+    await openSetup()
     await page.keyboard.type('abc123')
     assert.equal(await keyField.inputValue(), 'abc123')
     await page.evaluate(() => navigator.clipboard.writeText('browser-test-only'))
@@ -360,13 +376,14 @@ export async function verifyDraftCheck({ browser, target, png }) {
     // 百家号成稿没有 <a>，不能把源稿快照伪装成实时定位；在保留外链的平台验证实际结构差异。
     await page.getByRole('tab', { name: /^搜狐/ }).click()
     await page.getByRole('button', { name: '编辑正文', exact: true }).click()
+    assert.equal(await standaloneCheck.count(), 0, '编辑态不能默认显示「AI 检查内容」')
     const originalLinkCount = await article.locator('a[href^="https:"]').count()
     await article.locator('a[href="https://example.test/manual"]').evaluate((link) => {
       link.replaceWith(...link.childNodes)
       document.querySelector('#platform-article').dispatchEvent(new InputEvent('input', { bubbles: true }))
     })
     assert.equal(await source.inputValue(), draft)
-    await localCheck.click()
+    await compareLocally()
     const linkLoss = localFindings.locator('li').filter({ hasText: `外链 ${originalLinkCount}→${originalLinkCount - 1}` })
     await linkLoss.getByRole('button', { name: /定位/u }).click()
     assert.match(await linkLoss.textContent(), /未能定位.*全篇数量变化/u)
@@ -374,15 +391,17 @@ export async function verifyDraftCheck({ browser, target, png }) {
       paragraph.remove()
       document.querySelector('#platform-article').dispatchEvent(new InputEvent('input', { bubbles: true }))
     })
-    await localCheck.click()
+    await compareLocally()
     const missing = localFindings.locator('li').filter({ hasText: '疑似缺失段落' })
     await missing.getByRole('button', { name: /定位/u }).click()
     assert.match(await missing.textContent(), /第二次按装.*未能定位.*已经不在当前成稿/u)
     await page.getByRole('tab', { name: /^百家/ }).click()
 
     const originalHtml = await article.innerHTML()
-    await check.click()
+    await runCheck()
     await findings.waitFor()
+    assert(await details.getByRole('button', { name: '重新检查', exact: true }).evaluate((el) => el === document.activeElement),
+      '键盘运行检查后仍应留在校对工具内')
     if (screenshots) await page.screenshot({ path: `${screenshots}/deepseek-findings-desktop.png` })
     await page.getByRole('heading', { name: '多平台排版', exact: true }).click()
     await details.waitFor({ state: 'hidden' })
@@ -408,17 +427,31 @@ export async function verifyDraftCheck({ browser, target, png }) {
       const scroller = el.closest('.preview__scroll')
       const viewport = scroller.getBoundingClientRect()
       const locator = document.querySelector('.ai-locator').getBoundingClientRect()
+      const delivery = scroller.closest('.panel--preview').querySelector('.action-bar__delivery')
+      const deliveryBottom = delivery && getComputedStyle(delivery).position === 'sticky' ? delivery.getBoundingClientRect().bottom : 0
       const review = scroller.querySelector('.publish-review')
       const inset = review && getComputedStyle(review).position === 'sticky' ? review.getBoundingClientRect().bottom : 0
       return block.top >= Math.max(0, locator.bottom, viewport.top, inset)
         && block.bottom <= Math.min(innerHeight, viewport.bottom)
-        && locator.top >= 0 && locator.bottom <= innerHeight
+        && locator.top >= Math.max(0, deliveryBottom) - 1 && locator.bottom <= innerHeight
     })
     assert(await visibleApartFromBars(bodyHit), '长文第二处命中与定位栏应同时在视野内，且不被预检挡住')
     assert.match(await locator.textContent(), /第 4 \/ 6 处.*正文 · 按装/u)
+    assert(await locator.getByText('建议：人工核对', { exact: true }).isVisible(), '无需悬停即可看到当前建议')
     assert.equal(await details.locator('.content-check__list [aria-current="true"]').count(), 1)
     assert.deepEqual(await marks('studio-content-current'), ['按装'])
     assert(await current.evaluate((el) => el === document.activeElement), '列表定位后键盘焦点回到可见导航')
+    const viewAll = locator.getByRole('button', { name: '查看全部 6 条', exact: true })
+    const beforeReturningToList = requests.length
+    await viewAll.press('Enter')
+    await findings.waitFor()
+    assert.equal(await findings.getByRole('listitem').count(), 6)
+    assert.equal(requests.length, beforeReturningToList, '直接返回全部建议不重新请求')
+    await page.keyboard.press('Tab')
+    assert(await details.getByRole('button', { name: '关闭详情' }).evaluate((el) => el === document.activeElement))
+    await page.keyboard.press('Escape')
+    await details.waitFor({ state: 'hidden' })
+    assert(await viewAll.evaluate((el) => el === document.activeElement), '退出建议列表后焦点回到查看全部')
     if (screenshots) await page.screenshot({ path: `${screenshots}/ai-locator-1440.png` })
     await bodyHit.evaluate((el) => { el.closest('.preview__scroll').scrollTop = 0 })
     await current.focus()
@@ -445,6 +478,13 @@ export async function verifyDraftCheck({ browser, target, png }) {
     await current.click()
     assert(await visibleApartFromBars(bodyHit), '窄屏页面滚动时也能在原句旁保留定位栏')
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+    const narrowRequests = requests.length
+    await viewAll.press('Enter')
+    await findings.getByRole('button', { name: '定位正文中的「已经已经」', exact: true }).press('Enter')
+    await details.waitFor({ state: 'hidden' })
+    assert(await visibleApartFromBars(bodyHit), '可以从窄屏全部建议直接键盘定位任意一条')
+    assert(await locator.getByText('建议：人工核对', { exact: true }).isVisible(), '窄屏也展示当前建议')
+    assert.equal(requests.length, narrowRequests)
     if (screenshots) await page.screenshot({ path: `${screenshots}/ai-locator-390.png` })
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.getByRole('button', { name: '专注编辑', exact: true }).click()
@@ -545,11 +585,12 @@ export async function verifyDraftCheck({ browser, target, png }) {
     assert.equal((await marks('studio-content-issue')).length, 0)
     assert.equal((await marks('studio-content-current')).length, 0)
     assert.equal(await locator.count(), 0)
-    await check.click()
+    await runCheck()
+    await findings.waitFor()
     await typeset()
     assert.equal(await findings.count(), 0, '重新排版清除旧校对结果')
     await page.getByRole('button', { name: '编辑正文', exact: true }).click()
-    await check.click()
+    await runCheck()
     await findings.waitFor()
     const place = article.getByText('插入图片测试：图前图后', { exact: true })
     await place.scrollIntoViewIfNeeded()
@@ -566,11 +607,12 @@ export async function verifyDraftCheck({ browser, target, png }) {
     assert.equal(await locator.count(), 1, '插入图片不清除旧定位栏')
     await typeset()
     assert.match(await article.locator('img[alt="配图"]').getAttribute('src'), /^data:image\/png/u)
-    await check.click()
+    await runCheck()
+    await findings.waitFor()
     await page.getByRole('button', { name: '撤销右侧改动', exact: true }).click()
     assert.equal(await findings.count(), 0, '撤销当前平台编辑清除旧校对结果')
     replyKind = 'error'
-    await check.click()
+    await runCheck()
     await aiStatus.filter({ hasText: '请求过于频繁' }).waitFor()
     assert.equal(await locator.count(), 0)
     replyKind = 'empty'
@@ -629,7 +671,7 @@ export async function verifyDraftCheck({ browser, target, png }) {
     await sohu.click()
     await edit.click()
     await remove(article.getByText('故意整段删掉的原文。', { exact: true }))
-    await localCheck.click()
+    await compareLocally()
     const missingInSohu = localFindings.locator('li').filter({ hasText: '故意整段删掉的原文。' })
     await missingInSohu.getByRole('button', { name: /定位/u }).click()
     assert.match(await missingInSohu.textContent(), /疑似缺失段落.*基线第 2 段.*未能定位/u)
@@ -650,7 +692,7 @@ export async function verifyDraftCheck({ browser, target, png }) {
     assert(await page.getByRole('button', { name: '完成编辑', exact: true }).isVisible())
 
     assert.deepEqual(externalRequests, [], '除模拟的 DeepSeek 官方地址外，校对和拖放没有额外请求')
-    return ['稿件拖入与替换确认', '校对红线与重复词定位', '长文、窄屏和专注模式的持续 AI 定位、键盘导航', '改标题、改正文和删段后的建议保留与重新定位', '兼容来源标识、外链与段落差异定位', '剪贴板隔离', '图片拖放与重新排版', '搜狐删除外链、百家号删保护段、平台隔离和缺段']
+    return ['稿件拖入与替换确认', '校对工具手动发起请求、定位栏直达已有结果', '校对红线与重复词定位', '长文、窄屏和专注模式的持续 AI 定位、键盘导航', '改标题、改正文和删段后的建议保留与重新定位', '兼容来源标识、外链与段落差异定位', '剪贴板隔离', '图片拖放与重新排版', '搜狐删除外链、百家号删保护段、平台隔离和缺段']
   } finally {
     await context.close()
   }

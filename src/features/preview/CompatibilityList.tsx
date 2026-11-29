@@ -44,9 +44,9 @@ export function CompatibilityList({
   const rest = warnings.length - blockers
   const summary = blockers > 0
     ? rest > 0
-      ? `${blockers} 项需处理，另有 ${rest} 项提示 · 复制前需确认`
-      : `${blockers} 项需处理 · 复制前需确认`
-    : `${warnings.length} 项兼容性提示 · 复制前需确认`
+      ? `${blockers} 项需处理，另有 ${rest} 项提示`
+      : `${blockers} 项需处理`
+    : `${warnings.length} 项兼容性提示`
 
   return (
     <section className="compat" aria-label={`${platformName}兼容性检查`}>

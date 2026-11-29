@@ -93,16 +93,28 @@ try {
       assert.equal(prompt.type(), 'confirm')
       assert.match(prompt.message(), message)
     }
+    const copyDirectly = async (button, expectedText) => {
+      const prompts = []
+      const rejectUnexpected = (dialog) => {
+        prompts.push(dialog.message())
+        return dialog.dismiss()
+      }
+      page.on('dialog', rejectUnexpected)
+      try {
+        await button.click()
+        assert.deepEqual(prompts, [], '无关字段的提示不应中断复制')
+        assert.equal(await clipboard(), expectedText)
+      } finally {
+        page.off('dialog', rejectUnexpected)
+      }
+    }
     await attempt(copyBody, false)
     assert.equal(await clipboard(), '剪贴板原值')
     await attempt(copyBody, true)
     assert.match(await clipboard(), /转发后领取资料/u)
     const clipboardTypes = await page.evaluate(async () => (await navigator.clipboard.read()).flatMap((item) => item.types))
     assert(clipboardTypes.includes('text/html'))
-    await attempt(copyTitle, false)
-    assert.match(await clipboard(), /转发后领取资料/u)
-    await attempt(copyTitle, true)
-    assert.equal(await clipboard(), '社区阅读活动')
+    await copyDirectly(copyTitle, '社区阅读活动')
 
     await tabs.nth(4).click()
     assert.equal(await status.textContent(), '本地未发现疑似风险')
@@ -122,7 +134,7 @@ try {
     await typeset('# 工厂观察\n\n媒体来源：<https://example.test/first>\n\n另一来源：<https://example.test/second>')
     await tabs.nth(3).click()
     const compatibility = page.locator('.compat')
-    assert.match(await compatibility.locator('.compat__summary').innerText(), /2 项兼容性提示 · 复制前需确认/u)
+    assert.equal(await compatibility.locator('.compat__summary').innerText(), '2 项兼容性提示')
     assert.equal(await status.textContent(), '本地未发现疑似风险')
     assert.equal(await page.locator('.article a').count(), 0)
     const compatToggle = compatibility.getByRole('button', { name: '百家号兼容性', exact: true })
@@ -160,16 +172,13 @@ try {
     await page.evaluate(() => navigator.clipboard.writeText('兼容性取消时保留'))
     const linkWarning = /百家号兼容性提示（2 项）.*网址仍在正文/su
     await copyTitle.focus()
-    await page.keyboard.press('Tab')
+    await page.keyboard.press('Shift+Tab')
     assert.equal(await copyBody.evaluate((el) => el === document.activeElement && getComputedStyle(el).outlineWidth === '2px'), true)
     await attempt(copyBody, false, linkWarning, 'Enter')
     assert.equal(await clipboard(), '兼容性取消时保留')
     await attempt(copyBody, true, linkWarning, 'Enter')
     assert.match(await clipboard(), /example\.test\/first.*example\.test\/second/su)
-    await attempt(copyTitle, false, /仍要复制标题吗/u)
-    assert.match(await clipboard(), /example\.test\/first/u)
-    await attempt(copyTitle, true, /仍要复制标题吗/u)
-    assert.equal(await clipboard(), '工厂观察')
+    await copyDirectly(copyTitle, '工厂观察')
     await page.getByRole('button', { name: '专注编辑' }).click()
     await checkCompatPlacement('focus')
     await attempt(copyBody, false, /百家号兼容性提示（2 项）.*网址仍在正文.*兼容性清单/su)

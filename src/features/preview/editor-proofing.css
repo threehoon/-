@@ -1,0 +1,4 @@
+/* Keep the whole-draft undo slot stable when someone starts typing. */
+.editor-proof-discard[aria-hidden='true'] {
+  visibility: hidden;
+}

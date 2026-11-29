@@ -84,7 +84,7 @@
   --ease-standard: cubic-bezier(0.2, 0, 0, 1);
 
   /* 布局 */
-  --topbar-height: 56px;
+  --topbar-height: 48px;
   --source-min-width: 380px;
   --preview-min-width: 520px;
   --wechat-canvas-width: 677px;

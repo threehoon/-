@@ -9,7 +9,9 @@ import { activeTypography, applyFontSize, runNativeTextStyle, type ActiveTypogra
 import { ArticleHistory, bookmarkArticle, restoreArticleBookmark, type HistoryAction } from './article-history'
 import { clipboardImage, LOCAL_IMAGE_ACCEPT, readLocalImage } from './local-image'
 import { editedArticleText } from './article-text'
-import { ARTICLE_CHECK_DETAILS_ID, ARTICLE_CHECK_FORM_ID } from './panel-ids'
+import { ProofingToolsButton } from './ArticleCheck'
+import { articleTitleElement } from './issue-locations'
+import './editor-proofing.css'
 
 const FORMATS = {
   paragraph: ['formatBlock', 'p'],
@@ -32,6 +34,7 @@ export interface ArticleLayout {
   readonly action?: ReactNode
   readonly focusAction?: ReactNode
   readonly tools?: ReactNode
+  readonly draftAction?: ReactNode
   readonly article?: ReactNode
   readonly editing?: boolean
   readonly templateBlockReason?: string | null
@@ -102,6 +105,30 @@ function previewScroll(article: HTMLElement): HTMLElement | null {
   return article.closest('.preview__scroll')
 }
 
+function revealInitialCaret(article: HTMLElement) {
+  const view = article.ownerDocument.defaultView
+  const scroller = previewScroll(article)
+  const selection = rangeIn(article)
+  if (!view || !scroller || !selection?.collapsed || !view.matchMedia?.('(max-width: 899px)').matches) return
+  const caretRect = selection.getClientRects?.()[0]
+  // An empty editor may not report a caret rectangle; reveal its first line, not the whole article.
+  const caretTop = caretRect?.top ?? article.getBoundingClientRect().top
+  const caretBottom = caretRect?.bottom ?? caretTop + parseFloat(view.getComputedStyle(article).fontSize)
+  const bounds = scroller.getBoundingClientRect()
+  const nested = scroller.scrollHeight > scroller.clientHeight
+  let top = Math.max(0, bounds.top)
+  const bottom = Math.min(view.innerHeight, bounds.bottom)
+  const panel = scroller.closest('.panel--preview')
+  for (const bar of panel?.querySelectorAll<HTMLElement>('.action-bar__delivery, .ai-locator-host, .publish-review') ?? []) {
+    const box = bar.getBoundingClientRect()
+    if (box.height && box.top <= top + 1 && view.getComputedStyle(bar).position === 'sticky') top = Math.max(top, box.bottom)
+  }
+  const delta = caretTop < top ? Math.floor(caretTop - top) : caretBottom > bottom ? Math.ceil(caretBottom - bottom) : 0
+  if (!delta) return
+  if (nested) scroller.scrollTop += delta
+  else view.scrollBy(0, delta)
+}
+
 function capturePosition(article: HTMLElement, saved: Range | null): LayoutPosition {
   const scroller = previewScroll(article)
   const scrollBounds = scroller?.getBoundingClientRect()
@@ -159,6 +186,7 @@ export function EditableArticle({ document, template, onEdit, onImageError, hasP
   const [typography, setTypography] = useState<ActiveTypography>({ fontId: '', size: '' })
   const pickerRange = useRef<Range | null>(null)
   const layoutPosition = useRef<LayoutPosition | null>(null)
+  const enteringEdit = useRef(false)
   const readingImage = useRef(false)
   const composing = useRef(false)
   const endComposition = useRef<(() => void) | null>(null)
@@ -196,10 +224,12 @@ export function EditableArticle({ document, template, onEdit, onImageError, hasP
     if (!article || !hasEditSession) return
     const position = layoutPosition.current
     layoutPosition.current = null
+    const entering = enteringEdit.current
+    enteringEdit.current = false
     if (article.getAttribute('contenteditable') === 'true') {
       // The title input stays mounted across layout changes; leave its caret alone.
       const active = article.ownerDocument.activeElement
-      if (active instanceof HTMLInputElement && article.parentElement?.contains(active)) return
+      if (active instanceof HTMLInputElement && article.parentElement && active === articleTitleElement(article.parentElement)) return
       article.focus({ preventScroll: true })
       const saved = position?.range
       if (saved && !composing.current && article.contains(saved.commonAncestorContainer)) {
@@ -216,6 +246,7 @@ export function EditableArticle({ document, template, onEdit, onImageError, hasP
       previewScroll(article)?.focus({ preventScroll: true })
     }
     if (position) restoreReadingPosition(article, position)
+    if (entering) revealInitialCaret(article)
   }, [hasEditSession, focused])
 
   const refreshTypography = useCallback((article: HTMLElement, range: Range | null) => {
@@ -321,6 +352,7 @@ export function EditableArticle({ document, template, onEdit, onImageError, hasP
     if (!article || !onFocusChange || (enabled && !onEdit)) return
     layoutPosition.current = capturePosition(article, caret.current)
     if (enabled && !hasEditSession) {
+      enteringEdit.current = true
       lastHtml.current = article.innerHTML
       setEditSession({ html: document.html, template })
     }
@@ -505,6 +537,7 @@ export function EditableArticle({ document, template, onEdit, onImageError, hasP
           pickerRange.current = null
           setEditSession(null)
         } else {
+          enteringEdit.current = true
           lastHtml.current = canvas.current?.innerHTML ?? document.html
           setEditSession({ html: document.html, template })
         }
@@ -527,9 +560,19 @@ export function EditableArticle({ document, template, onEdit, onImageError, hasP
     </button>
   ) : null
 
-  const tools = editing || hasPlatformEdits ? (
+  const discard = (editing || hasPlatformEdits) && (
+    <button type="button" className="btn btn--ghost btn--small editor-proof-discard" disabled={!hasPlatformEdits || !onDiscard || reading}
+      aria-hidden={!hasPlatformEdits || undefined} aria-describedby={hasPlatformEdits ? 'article-patch-status' : undefined}
+      title="已修改成稿，左侧原稿不变。"
+      onClick={onDiscard}>撤销右侧改动</button>
+  )
+  const editStatus = hasPlatformEdits ? (
+    <span id="article-patch-status" className="visually-hidden" role="status">已修改成稿，左侧原稿不变。</span>
+  ) : null
+
+  const tools = editing ? (
     <div className="article-edit">
-      {editing ? (
+      <div className="article-edit__toolbar">
         <EditorToolbar
           label="成稿格式工具栏"
           disabled={reading || link !== null || isComposing}
@@ -540,8 +583,15 @@ export function EditableArticle({ document, template, onEdit, onImageError, hasP
           onFontFamily={(family) => formatTypography({ family })}
           onFontSize={(size) => formatTypography({ size })}
         />
-      ) : null}
-      {editing && link ? (
+        <div className="article-edit__utilities">
+          {focusCanvasControl}
+          <ProofingToolsButton />
+          {discard}
+        </div>
+      </div>
+      <p className="visually-hidden" id="article-edit-hint">未开启联动时，编辑仅影响当前平台。选中文字可改字体和字号，也可拖入单张图片。</p>
+      {editStatus}
+      {link ? (
         <form
           className="field"
           onSubmit={(event) => {
@@ -563,25 +613,7 @@ export function EditableArticle({ document, template, onEdit, onImageError, hasP
           </div>
         </form>
       ) : null}
-      {editing ? (
-        <div className="article-edit__guide">
-          <p className="article-edit__hint" id="article-edit-hint">
-            {!hasPlatformEdits ? '未开启联动时，编辑仅影响当前平台。' : null}选中文字可改字体和字号，也可拖入单张图片。
-          </p>
-          <div className="content-check__actions">
-            {focusCanvasControl}
-            <button type="submit" form={ARTICLE_CHECK_FORM_ID} aria-controls={ARTICLE_CHECK_DETAILS_ID} className="btn btn--ghost btn--small">AI 检查内容</button>
-            <button type="submit" form={ARTICLE_CHECK_FORM_ID} aria-controls={ARTICLE_CHECK_DETAILS_ID} value="local" className="btn btn--ghost btn--small">本地比对</button>
-          </div>
-        </div>
-      ) : null}
-      {hasPlatformEdits ? (
-        <div className="article-edit__guide">
-          <p className="article-edit__hint" id="article-patch-status" role="status">已修改成稿，左侧原稿不变。</p>
-          <button type="button" className="btn btn--ghost btn--small" disabled={!onDiscard || reading}
-            aria-describedby="article-patch-status" onClick={onDiscard}>撤销右侧改动</button>
-        </div>
-      ) : null}
+
       <input
         ref={picker}
         type="file"
@@ -695,5 +727,6 @@ export function EditableArticle({ document, template, onEdit, onImageError, hasP
     />
   )
 
-  return renderLayout({ action, focusAction, tools, article, editing, templateBlockReason })
+  const draftAction = !editing && hasPlatformEdits ? <>{editStatus}{discard}</> : null
+  return renderLayout({ action, focusAction, tools, draftAction, article, editing, templateBlockReason })
 }

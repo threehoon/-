@@ -154,6 +154,13 @@ async function verifyWorkbench() {
   assert(await page.getByRole('tab', { name: /公众号/, selected: true }).count())
   assert.equal(await article.getByText('浏览器验收样稿', { exact: true }).count(), 0)
   await shot('02-images-1440')
+  await page.getByRole('button', { name: /^定位 .*预览图片「失效外链」加载失败/u }).click()
+  await page.locator('.compat [popover]').waitFor({ state: 'hidden' })
+  assert(await article.locator('img[alt="失效外链"]').evaluate((image) => {
+    const target = image.getBoundingClientRect()
+    const viewport = image.closest('.preview__scroll').getBoundingClientRect()
+    return target.top >= viewport.top && target.bottom <= viewport.bottom
+  }), '图片定位应把失效图片带入正文可视区')
 
   const tabs = page.getByRole('tab')
   assert.equal(await tabs.count(), 6)
@@ -187,7 +194,18 @@ async function verifyWorkbench() {
     configurable: true,
     value: () => Promise.reject(new DOMException('验收模拟权限拒绝', 'NotAllowedError')),
   }))
-  await confirmImageWarning(page.getByRole('button', { name: '复制标题' }))
+  const unexpectedTitlePrompts = []
+  const dismissUnexpectedTitlePrompt = (dialog) => {
+    unexpectedTitlePrompts.push(dialog.message())
+    return dialog.dismiss()
+  }
+  page.on('dialog', dismissUnexpectedTitlePrompt)
+  try {
+    await page.getByRole('button', { name: '复制标题' }).click()
+    assert.deepEqual(unexpectedTitlePrompts, [], '正文图片加载失败不应打断标题复制')
+  } finally {
+    page.off('dialog', dismissUnexpectedTitlePrompt)
+  }
   await page.getByText(/标题已复制为富文本/).waitFor()
   assert.equal(await page.evaluate(() => navigator.clipboard.readText()), '浏览器验收样稿')
   await confirmImageWarning(copyBody)
