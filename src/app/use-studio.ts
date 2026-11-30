@@ -62,6 +62,8 @@ export interface StudioApi {
   readonly refreshDrafts: () => Promise<void>
   readonly newDraft: () => Promise<void>
   readonly selectDraft: (id: string) => Promise<void>
+  readonly deleteDraft: (draft: DraftSummary) => Promise<void>
+  readonly renameDraft: (draft: DraftSummary, name: string) => Promise<void>
   readonly exportBackup: () => Promise<void>
   readonly importBackup: (file: File) => Promise<boolean>
   readonly platforms: readonly PlatformDefinition[]
@@ -171,7 +173,8 @@ export function useStudio(ports: StudioPorts): StudioApi {
   }, [])
   const {
     status: draftStatus, save, replace, drafts, activeId: activeDraftId,
-    create: createDraftRecord, switchTo: switchDraftRecord, refresh: refreshDrafts,
+    create: createDraftRecord, switchTo: switchDraftRecord, remove: removeDraftRecord, refresh: refreshDrafts,
+    rename: renameDraftRecord, currentName: currentDraftName,
   } = useDraftPersistence(restore)
   const commit = useCallback((next: StudioState, previous: StudioState) => {
     if (replacingDraft.current || next === previous) return
@@ -212,7 +215,7 @@ export function useStudio(ports: StudioPorts): StudioApi {
     setState(next)
   }, [])
 
-  const changeDraft = useCallback(async (load: (initial: StudioState, images: Map<string, Blob>) => Promise<StudioState>) => {
+  const changeDraft = useCallback(async (load: (initial: StudioState, images: Map<string, Blob>) => Promise<StudioState | null>) => {
     const previous = stateRef.current
     if (replacingDraft.current || previous.typesetting) throw new Error('当前稿件正在处理，请完成后再试。')
     const initial = createInitialState({ platform: DEFAULT_PLATFORM_ID })
@@ -222,7 +225,7 @@ export function useStudio(ports: StudioPorts): StudioApi {
       const operation = load(initial, images)
       replacingDraft.current = operation
       const next = await operation
-      installDraft({ ...next, generation: previous.generation + 1 }, images)
+      if (next) installDraft({ ...next, generation: previous.generation + 1 }, images)
     } catch (error) {
       for (const url of images.keys()) revokeObjectUrl(url)
       throw error
@@ -243,12 +246,21 @@ export function useStudio(ports: StudioPorts): StudioApi {
     }
   }, [activeDraftId, changeDraft, switchDraftRecord])
 
+  const deleteDraft = useCallback((draft: DraftSummary) => changeDraft((initial, images) =>
+    removeDraftRecord(draft, captureDraft(initial, images), (snapshot) => restoreDraft(snapshot, initial, images)),
+  ), [changeDraft, removeDraftRecord])
+
+  const renameDraft = useCallback((draft: DraftSummary, name: string) => changeDraft(async () => {
+    await renameDraftRecord(draft, name)
+    return null
+  }), [changeDraft, renameDraftRecord])
+
   const exportBackup = useCallback(async () => {
     const snapshot = stateRef.current
     if (isEmptyDraft(snapshot)) throw new Error('还没有可备份的草稿。')
-    const backup = await encodeDraftBackup(captureDraft(snapshot, ownedObjectUrls.current))
+    const backup = await encodeDraftBackup(captureDraft(snapshot, ownedObjectUrls.current, currentDraftName()))
     downloadDraftBackup(backup)
-  }, [])
+  }, [currentDraftName])
 
   const importBackup = useCallback(async (file: File) => {
     const request = ++backupRequest.current
@@ -259,7 +271,7 @@ export function useStudio(ports: StudioPorts): StudioApi {
       replacingDraft.current || beforeRead.typesetting || previous.typesetting) {
       throw new Error('读取期间稿件已变化或正在排版，请重试。')
     }
-    if (!isEmptyDraft(previous) && !window.confirm('恢复备份会替换当前原稿、六平台成稿及本地图片。确定恢复吗？')) return false
+    if (!isEmptyDraft(previous) && !window.confirm('恢复备份会替换当前原稿、六平台成稿、草稿名及本地图片。确定恢复吗？')) return false
 
     const images = new Map<string, Blob>()
     const next = {
@@ -268,7 +280,7 @@ export function useStudio(ports: StudioPorts): StudioApi {
     }
     setRestoringBackup(true)
     try {
-      const replacement = replace(captureDraft(next, images))
+      const replacement = replace(captureDraft(next, images, snapshot.name ?? currentDraftName()))
       replacingDraft.current = replacement
       await replacement
       installDraft(next, images)
@@ -280,7 +292,7 @@ export function useStudio(ports: StudioPorts): StudioApi {
       replacingDraft.current = null
       setRestoringBackup(false)
     }
-  }, [installDraft, replace])
+  }, [currentDraftName, installDraft, replace])
 
   useEffect(() => {
     const bound = new Set(Object.values(state.boundAssets))
@@ -532,7 +544,7 @@ export function useStudio(ports: StudioPorts): StudioApi {
               return { ...next, importNotice: next.importNotice && { ...next.importNotice, detail: '已另存为新草稿，上一稿仍在草稿箱。' } }
             }
             const next = studioReducer(current, imported)
-            await replace(captureDraft(next, ownedObjectUrls.current), 'empty-import')
+            await replace(captureDraft(next, ownedObjectUrls.current, currentDraftName()), 'empty-import')
             return next
           })
         } catch (error) {
@@ -553,7 +565,7 @@ export function useStudio(ports: StudioPorts): StudioApi {
       return
     }
     dispatch({ type: 'import/failed', message: outcome.message, detail: outcome.detail })
-  }, [activeDraftId, changeDraft, createDraftRecord, dispatch, draftStatus, replace])
+  }, [activeDraftId, changeDraft, createDraftRecord, currentDraftName, dispatch, draftStatus, replace])
 
   const copy = useCallback(
     async (kind: CopyKind, previewWarnings: readonly CompatWarning[]) => {
@@ -734,6 +746,8 @@ export function useStudio(ports: StudioPorts): StudioApi {
     refreshDrafts,
     newDraft,
     selectDraft,
+    deleteDraft,
+    renameDraft,
     exportBackup,
     importBackup,
     platforms: PLATFORMS,

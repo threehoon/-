@@ -20,6 +20,8 @@ export function useDraftPersistence(restore: (store: DraftStore) => void) {
   const session = useRef<DraftSession | null>(null)
   const unsaved = useRef(false)
   const listing = useRef(0)
+  // The active draft's custom name travels with every capture so autosave never drops it.
+  const nameRef = useRef<string | null>(null)
 
   const updateSummary = useCallback((summary: DraftSummary) => {
     ++listing.current
@@ -36,6 +38,7 @@ export function useDraftPersistence(restore: (store: DraftStore) => void) {
       }
       const opened: DraftSession = { store, canSave: false, pending: null, writing: null, conflicted: false }
       session.current = opened
+      nameRef.current = store.activeName
       setDrafts(store.initialDrafts)
       try {
         if (store.activeId === null) throw new Error('No readable draft selected')
@@ -72,7 +75,7 @@ export function useDraftPersistence(restore: (store: DraftStore) => void) {
     if (current && !current.canSave) return
     unsaved.current = true
     if (!current || current.conflicted) return
-    current.pending = captureDraft(state, images)
+    current.pending = captureDraft(state, images, nameRef.current)
     if (current.writing) return
     setStatus('saving')
 
@@ -116,6 +119,7 @@ export function useDraftPersistence(restore: (store: DraftStore) => void) {
     try {
       const summary = await current.store.save(snapshot)
       if (session.current !== current) return
+      nameRef.current = current.store.activeName
       updateSummary(summary)
       unsaved.current = false
       setStatus('saved')
@@ -137,6 +141,7 @@ export function useDraftPersistence(restore: (store: DraftStore) => void) {
       const summary = await current.store.create(snapshot)
       if (session.current !== current) return
       current.canSave = true
+      nameRef.current = current.store.activeName
       updateSummary(summary)
       setActiveId(summary.id)
       setStatus(snapshot.state.markdown ? 'saved' : 'ready')
@@ -151,6 +156,7 @@ export function useDraftPersistence(restore: (store: DraftStore) => void) {
       const state = await current.store.switchTo(id, prepare)
       if (session.current === current) {
         current.canSave = true
+        nameRef.current = current.store.activeName
         setActiveId(id)
         setStatus(state.markdown ? 'saved' : 'ready')
       }
@@ -160,6 +166,42 @@ export function useDraftPersistence(restore: (store: DraftStore) => void) {
       throw new Error('未能打开所选草稿，当前稿件已保留。')
     }
   }, [cleanSession])
+
+  const remove = useCallback(async (draft: DraftSummary, blank: Snapshot, prepare: (snapshot: Snapshot) => StudioState) => {
+    const current = await cleanSession()
+    try {
+      const replacement = await current.store.remove(draft, blank, prepare)
+      if (session.current === current) {
+        ++listing.current
+        if (replacement) {
+          setDrafts(replacement.remaining)
+          current.canSave = true
+          nameRef.current = current.store.activeName
+          setActiveId(current.store.activeId)
+          setStatus(replacement.state.markdown ? 'saved' : 'ready')
+        } else {
+          setDrafts((entries) => entries.filter(({ id }) => id !== draft.id))
+        }
+      }
+      return replacement?.state ?? null
+    } catch (error) {
+      if (error instanceof DraftConflict) throw new Error('草稿已在另一标签页更新或删除。此次删除未执行；若本页有改动，请先备份再刷新。')
+      throw new Error('未能删除所选草稿，当前稿件已保留。请重试。')
+    }
+  }, [cleanSession])
+
+  const rename = useCallback(async (draft: DraftSummary, name: string) => {
+    const current = await cleanSession()
+    try {
+      const summary = await current.store.rename(draft, name)
+      if (session.current !== current) return
+      nameRef.current = current.store.activeName
+      updateSummary(summary)
+    } catch (error) {
+      if (error instanceof DraftConflict) throw new Error('草稿已在另一标签页更新或删除，重命名未执行。请刷新后重试。')
+      throw new Error('未能重命名草稿，请重试。')
+    }
+  }, [cleanSession, updateSummary])
 
   const refresh = useCallback(async () => {
     const current = session.current
@@ -173,5 +215,9 @@ export function useDraftPersistence(restore: (store: DraftStore) => void) {
     }
   }, [])
 
-  return { status, save, replace, drafts, activeId, create, switchTo, refresh }
+  const currentName = useCallback(() => nameRef.current, [])
+
+  return {
+    status, save, replace, drafts, activeId, create, switchTo, remove, rename, refresh, currentName,
+  }
 }

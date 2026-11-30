@@ -10,6 +10,13 @@ const ACTIVE_KEY = 'library:active'
 const SUMMARY_PREFIX = 'summary:'
 const VERSION = 1
 const MAX_INLINE_STATE_COST = 16 * 1024 * 1024
+export const DRAFT_NAME_MAX = 100
+
+// A draft name is optional: without one the list keeps deriving a title from the article.
+export function normalizeDraftName(value: string | null | undefined): string {
+  if (!value) return ''
+  return Array.from(value.replace(/\s+/gu, ' ').trim()).slice(0, DRAFT_NAME_MAX).join('')
+}
 
 const SAVED_FIELDS = [
   'markdown', 'sourceLocked', 'platform', 'revision', 'report', 'platformTemplates',
@@ -21,6 +28,7 @@ export interface DraftSnapshot {
   readonly version: typeof VERSION
   readonly state: DraftState
   readonly images: ReadonlyMap<string, Blob>
+  readonly name?: string
 }
 
 export function draftChanged(previous: StudioState, next: StudioState): boolean {
@@ -63,7 +71,7 @@ function draftFields(state: DraftState): DraftState {
   }
 }
 
-export function captureDraft(state: StudioState, ownedImages: ReadonlyMap<string, Blob>): DraftSnapshot {
+export function captureDraft(state: StudioState, ownedImages: ReadonlyMap<string, Blob>, name?: string | null): DraftSnapshot {
   const draft = draftFields(state)
   const images = new Map<string, Blob>()
   if (ownedImages.size) {
@@ -73,7 +81,8 @@ export function captureDraft(state: StudioState, ownedImages: ReadonlyMap<string
       return url
     })
   }
-  return { version: VERSION, state: draft, images }
+  const normalized = normalizeDraftName(name)
+  return { version: VERSION, state: draft, images, ...(normalized ? { name: normalized } : {}) }
 }
 
 // The record is private to this origin, but is still parsed before any saved HTML reaches the DOM.
@@ -134,6 +143,8 @@ export function isSnapshot(value: unknown, portable = false, inlineImages?: Set<
   return (!portable || Object.keys(state).every((key) => SAVED_FIELDS.some((field) => field === key))) &&
     text(state.markdown) && typeof state.sourceLocked === 'boolean' && platform(state.platform) &&
     number(state.revision) && platformRecord(state.titleOverrides, text) &&
+    (value.name === undefined || (text(value.name) && normalizeDraftName(value.name) !== '' &&
+      Array.from(value.name).length <= DRAFT_NAME_MAX)) &&
     platformRecord(state.platformTemplates, (value) => WECHAT_TEMPLATES.some(({ id }) => id === value)) &&
     platformRecord(state.bodyPatches, (value) => record(value) && html(value.html) && text(value.plainText) &&
       baseline(value.baseline) && (value.linkedMarkdown === undefined || text(value.linkedMarkdown)) &&
@@ -182,16 +193,25 @@ export interface DraftSummary {
   readonly id: string
   readonly title: string
   readonly updatedAt: number | null
+  readonly revision: number | null
 }
+
+type StoredSummary = Omit<DraftSummary, 'revision'> & { readonly revision?: number }
 
 export interface DraftStore {
   readonly activeId: string | null
+  readonly activeName: string | null
   readonly snapshot: DraftSnapshot | null
   readonly initialDrafts: readonly DraftSummary[]
   list(): Promise<readonly DraftSummary[]>
   save(snapshot: DraftSnapshot): Promise<DraftSummary>
   create(snapshot: DraftSnapshot): Promise<DraftSummary>
+  rename(draft: DraftSummary, name: string): Promise<DraftSummary>
   switchTo<T>(id: string, prepare: (snapshot: DraftSnapshot) => T): Promise<T>
+  remove<T>(draft: DraftSummary, blank: DraftSnapshot, prepare: (snapshot: DraftSnapshot) => T): Promise<{
+    readonly state: T
+    readonly remaining: readonly DraftSummary[]
+  } | null>
   close(): void
 }
 
@@ -233,16 +253,18 @@ async function readSnapshot(value: unknown): Promise<DraftSnapshot | undefined> 
 
 const isDraftId = (value: unknown): value is string => text(value) && (value === KEY || /^draft:[a-f0-9]{32}$/u.test(value))
 const summaryKey = (id: string) => `${SUMMARY_PREFIX}${id}`
+const newDraftId = () => `draft:${Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('')}`
 
-function summarize(id: string, snapshot: DraftSnapshot, updatedAt: number | null): DraftSummary {
+function summarize(id: string, snapshot: DraftSnapshot, updatedAt: number | null, revision: number): DraftSummary {
   const markdown = snapshot.state.markdown.replace(/^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/u, '')
   const firstLine = markdown.trimStart().split(/\r?\n/u, 1)[0].replace(/^#{1,6}\s+/u, '').trim()
-  const title = snapshot.state.report?.title?.trim() || firstLine || '未命名草稿'
-  return { id, title: Array.from(title.slice(0, 240)).slice(0, 100).join(''), updatedAt }
+  const title = snapshot.name || snapshot.state.report?.title?.trim() || firstLine || '未命名草稿'
+  return { id, title: Array.from(title.slice(0, 240)).slice(0, 100).join(''), updatedAt, revision }
 }
 
-function isSummary(value: unknown): value is DraftSummary {
+function isSummary(value: unknown): value is StoredSummary {
   return record(value) && isDraftId(value.id) && text(value.title) &&
+    (value.revision === undefined || number(value.revision)) &&
     (value.updatedAt === null || (number(value.updatedAt) && Number.isFinite(new Date(value.updatedAt).getTime())))
 }
 
@@ -256,7 +278,10 @@ function readRecord(db: IDBDatabase, key: string): Promise<unknown> {
 }
 
 async function readDraft(db: IDBDatabase, id: string) {
-  const stored = await readRecord(db, id)
+  return decodeRecord(await readRecord(db, id), id)
+}
+
+async function decodeRecord(stored: unknown, id: string) {
   if (id === KEY && stored === undefined) return { revision: 0, snapshot: null }
   if (!record(stored) || !number(stored.revision)) throw new Error('Unsupported draft record')
   const snapshot = await readSnapshot(stored.snapshot)
@@ -264,27 +289,97 @@ async function readDraft(db: IDBDatabase, id: string) {
   return { revision: stored.revision, snapshot }
 }
 
-// The document, its lightweight list entry and (when needed) the active pointer commit together.
-// The legacy `current` record and revision are kept in place; there is no copy/delete migration.
-function writeDraft(db: IDBDatabase, id: string, expected: number, write: (store: IDBObjectStore) => void): Promise<void> {
+function revisionOf(value: unknown) {
+  return value === undefined ? 0 : record(value) && number(value.revision) ? value.revision : null
+}
+
+interface LibraryRead {
+  readonly summaries: readonly DraftSummary[]
+  readonly legacy: unknown
+}
+
+// Read old summaries and their missing revisions together; a timestamp is not a version token.
+function collectLibrary(store: IDBObjectStore, done: (library: LibraryRead) => void) {
+  const listing = store.getAll(IDBKeyRange.bound(SUMMARY_PREFIX, `${SUMMARY_PREFIX}\uffff`))
+  const legacy = store.get(KEY)
+  listing.onsuccess = () => {
+    const entries = (listing.result as unknown[]).filter(isSummary)
+    const older = new Map(entries.filter(({ id, revision }) => id !== KEY && revision === undefined)
+      .map(({ id }) => [id, store.get(id)] as const))
+    const last = [...older.values()].at(-1) ?? legacy
+    last.onsuccess = () => {
+      const summaries = entries.map((summary) => ({
+        ...summary,
+        revision: summary.revision ?? revisionOf(older.get(summary.id)?.result),
+      }))
+      done({ summaries, legacy: legacy.result as unknown })
+    }
+  }
+}
+
+async function readLibrary(db: IDBDatabase) {
+  const library = await new Promise<LibraryRead>((resolve, reject) => {
+    const transaction = db.transaction(STORE, 'readonly')
+    transaction.onabort = () => reject(transaction.error ?? new Error('Could not list drafts'))
+    collectLibrary(transaction.objectStore(STORE), resolve)
+  })
+  const entries = library.summaries.filter(({ id }) => id !== KEY)
+  const legacySummary = library.summaries.find(({ id }) => id === KEY)
+  const legacyRevision = revisionOf(library.legacy)
+  if (legacySummary && legacySummary.revision === legacyRevision && legacyRevision !== 0) {
+    entries.push(legacySummary)
+  } else {
+    // The original single-draft app can write `current` without touching its summary.
+    const legacy = await decodeRecord(library.legacy, KEY).catch(() => null)
+    if (legacy?.snapshot) {
+      const summary = summarize(KEY, legacy.snapshot, null, legacy.revision)
+      entries.push(legacySummary?.revision === 0 && legacySummary.title === summary.title
+        ? { ...summary, updatedAt: legacySummary.updatedAt } : summary)
+    } else if (legacySummary && library.legacy !== undefined) {
+      entries.push({ ...legacySummary, revision: legacyRevision })
+    }
+  }
+  return { library, entries }
+}
+
+function sameLibrary(before: LibraryRead, after: LibraryRead) {
+  return revisionOf(before.legacy) === revisionOf(after.legacy) && before.summaries.length === after.summaries.length &&
+    before.summaries.every(({ id, revision, title, updatedAt }, index) => {
+      const entry = after.summaries[index]
+      return id === entry.id && revision === entry.revision && title === entry.title && updatedAt === entry.updatedAt
+    })
+}
+
+function updateRecords(db: IDBDatabase, keys: readonly [string, ...string[]], update: (store: IDBObjectStore, values: unknown[]) => void,
+  expectedLibrary?: LibraryRead): Promise<void> {
   return new Promise((resolve, reject) => {
     const transaction = db.transaction(STORE, 'readwrite', { durability: 'strict' })
     const store = transaction.objectStore(STORE)
-    const read = store.get(id)
+    const reads = keys.map((key) => store.get(key))
     let failure: unknown
     transaction.onabort = () => reject(failure instanceof Error ? failure : transaction.error ?? new Error('Could not save draft'))
     transaction.oncomplete = () => resolve()
-    read.onsuccess = () => {
+    const commit = (library?: LibraryRead) => {
       try {
-        const current: unknown = read.result
-        const actual = current === undefined ? 0 : record(current) ? current.revision : null
-        if (actual !== expected) throw new DraftConflict('Draft changed in another tab')
-        write(store)
+        if (expectedLibrary && (!library || !sameLibrary(expectedLibrary, library))) {
+          throw new DraftConflict('Draft list changed in another tab')
+        }
+        update(store, reads.map((read) => read.result as unknown))
       } catch (error) {
         failure = error
         transaction.abort()
       }
     }
+    if (expectedLibrary) collectLibrary(store, commit)
+    else reads[reads.length - 1].onsuccess = () => commit()
+  })
+}
+
+// The document, its lightweight list entry and (when needed) the active pointer commit together.
+function writeDraft(db: IDBDatabase, id: string, expected: number, write: (store: IDBObjectStore) => void): Promise<void> {
+  return updateRecords(db, [id], (store, [current]) => {
+    if (revisionOf(current) !== expected) throw new DraftConflict('Draft changed in another tab')
+    write(store)
   })
 }
 
@@ -306,51 +401,60 @@ export async function openDraftStore(): Promise<DraftStore> {
     const selected = await readRecord(db, ACTIVE_KEY)
     const selectedId = isDraftId(selected) ? selected : KEY
     const loaded = await readDraft(db, selectedId).catch(() => null)
-    let active = loaded ? { id: selectedId, revision: loaded.revision } : null
-    const storedSummaries = () =>
-      new Promise<readonly DraftSummary[]>((resolve, reject) => {
-        const transaction = db.transaction(STORE, 'readonly')
-        const request = transaction.objectStore(STORE).getAll(IDBKeyRange.bound(SUMMARY_PREFIX, `${SUMMARY_PREFIX}\uffff`))
-        transaction.onabort = () => reject(transaction.error ?? new Error('Could not list drafts'))
-        transaction.oncomplete = () => resolve((request.result as unknown[]).filter(isSummary))
-      })
-    const list = async (knownLegacy?: DraftSnapshot | null) => {
-      const entries = await storedSummaries()
-      if (entries.some(({ id }) => id === KEY)) return entries
-      // An older tab can write `current` without a summary, even after a new draft was selected.
-      // Never rewrite the old record or cache an unverified summary of it in the database.
-      const legacy = knownLegacy === undefined ? (await readDraft(db, KEY).catch(() => null))?.snapshot : knownLegacy
-      return legacy ? [...entries, summarize(KEY, legacy, null)] : entries
-    }
+    let active = loaded ? { id: selectedId, revision: loaded.revision, name: loaded.snapshot?.name ?? null } : null
+    const list = async () => (await readLibrary(db)).entries
     return {
       get activeId() { return active?.id ?? null },
+      get activeName() { return active?.name ?? null },
       snapshot: loaded?.snapshot ?? null,
-      initialDrafts: await list(selectedId === KEY ? loaded?.snapshot ?? null : undefined),
-      list: () => list(),
+      initialDrafts: await list(),
+      list,
       close: () => db.close(),
       save: async (next) => {
         if (!active) throw new Error('No readable draft selected')
         const { id, revision: expected } = active
         const snapshot = largeState(next.state) ? await storeLargeDraft(next) : next
-        const summary = summarize(id, next, Date.now())
+        const summary = summarize(id, next, Date.now(), expected + 1)
         await writeDraft(db, id, expected, (store) => {
           store.put({ revision: expected + 1, snapshot }, id)
           store.put(summary, summaryKey(id))
         })
-        active = { id, revision: expected + 1 }
+        active = { id, revision: expected + 1, name: next.name ?? null }
         return summary
       },
       create: async (next) => {
-        const random = crypto.getRandomValues(new Uint8Array(16))
-        const id = `draft:${Array.from(random, (byte) => byte.toString(16).padStart(2, '0')).join('')}`
+        const id = newDraftId()
         const snapshot = largeState(next.state) ? await storeLargeDraft(next) : next
-        const summary = summarize(id, next, Date.now())
+        const summary = summarize(id, next, Date.now(), 1)
         await writeDraft(db, id, 0, (store) => {
           store.put({ revision: 1, snapshot }, id)
           store.put(summary, summaryKey(id))
           store.put(id, ACTIVE_KEY)
         })
-        active = { id, revision: 1 }
+        active = { id, revision: 1, name: next.name ?? null }
+        return summary
+      },
+      rename: async (draft, rawName) => {
+        if (!isDraftId(draft.id)) throw new Error('Invalid draft ID')
+        const name = normalizeDraftName(rawName)
+        if (!name) throw new Error('草稿名不能为空。')
+        const current = await readDraft(db, draft.id)
+        if (!current.snapshot) throw new Error('Draft not found')
+        const localRevision = active?.id === draft.id ? active.revision : draft.revision
+        // A freshly listed row must not advance the revision of a stale editor.
+        if (current.revision !== draft.revision || current.revision !== localRevision) throw new DraftConflict('Draft changed in another tab')
+        const revision = current.revision + 1
+        const named = { ...current.snapshot, name }
+        const snapshot = largeState(named.state) ? await storeLargeDraft(named) : named
+        const summary = summarize(draft.id, named, draft.updatedAt, revision)
+        await updateRecords(db, [draft.id, summaryKey(draft.id)], (store, [stored, listed]) => {
+          if (revisionOf(stored) !== draft.revision) throw new DraftConflict('Draft changed in another tab')
+          const listedHere = isSummary(listed) ? listed.id === draft.id : draft.id === KEY && stored !== undefined
+          if (!listedHere) throw new DraftConflict('Draft changed in another tab')
+          store.put({ revision, snapshot }, draft.id)
+          store.put(summary, summaryKey(draft.id))
+        })
+        if (active?.id === draft.id) active = { ...active, revision, name }
         return summary
       },
       switchTo: async (id, prepare) => {
@@ -362,8 +466,54 @@ export async function openDraftStore(): Promise<DraftStore> {
         await writeDraft(db, id, target.revision, (store) => {
           store.put(id, ACTIVE_KEY)
         })
-        active = { id, revision: target.revision }
+        active = { id, revision: target.revision, name: target.snapshot.name ?? null }
         return prepared
+      },
+      remove: async (draft, blank, prepare) => {
+        if (!isDraftId(draft.id)) throw new Error('Invalid draft ID')
+        const current = active
+        const library = !current || current.id === draft.id ? await readLibrary(db) : null
+        const remaining = library?.entries.filter(({ id }) => id !== draft.id) ?? []
+        let next: { id: string; expected: number; name: string | null; state: ReturnType<typeof prepare>; created: DraftSummary | null } | null = null
+        if (library) {
+          const candidates = [...remaining].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+          for (const { id, revision } of candidates) {
+            const entry = await readDraft(db, id).catch(() => null)
+            if (!entry?.snapshot) continue
+            if (entry.revision !== revision) throw new DraftConflict('Replacement draft changed in another tab')
+            next = { id, expected: entry.revision, name: entry.snapshot.name ?? null, state: prepare(entry.snapshot), created: null }
+            break
+          }
+          if (!next) {
+            const id = newDraftId()
+            next = { id, expected: 0, name: blank.name ?? null, state: prepare(blank), created: summarize(id, blank, Date.now(), 1) }
+          }
+        }
+        const fallbackId = next?.id ?? current?.id
+        await updateRecords(db, [draft.id, summaryKey(draft.id), ACTIVE_KEY, ...(fallbackId ? [fallbackId] : [])],
+          (store, [stored, summary, selected, fallback]) => {
+            const actual = revisionOf(stored)
+            const listed = isSummary(summary) ? summary.id === draft.id : draft.id === KEY && stored !== undefined
+            if (!listed || actual !== draft.revision ||
+              (current?.id === draft.id && actual !== current.revision)) throw new DraftConflict('Draft changed in another tab')
+            if (next && revisionOf(fallback) !== next.expected) throw new DraftConflict('Replacement draft changed in another tab')
+            if (!next && selected === draft.id && (revisionOf(fallback) === null || (fallback === undefined && fallbackId !== KEY))) {
+              throw new DraftConflict('Active draft changed in another tab')
+            }
+
+            // Keep no manuscript data, but prevent legacy tabs (including blank ones) from writing `current` again.
+            if (draft.id === KEY) store.put({ deleted: true }, KEY)
+            else store.delete(draft.id)
+            store.delete(summaryKey(draft.id))
+            if (next?.created) {
+              store.put({ revision: 1, snapshot: blank }, next.id)
+              store.put(next.created, summaryKey(next.id))
+            }
+            if (fallbackId && (next || selected === draft.id)) store.put(fallbackId, ACTIVE_KEY)
+          }, library?.library)
+        if (!next) return null
+        active = { id: next.id, revision: next.created ? 1 : next.expected, name: next.name }
+        return { state: next.state, remaining: next.created ? [...remaining, next.created] : remaining }
       },
     }
   } catch (error) {

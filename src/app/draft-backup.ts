@@ -140,7 +140,9 @@ export async function encodeDraftBackup(snapshot: DraftSnapshot): Promise<Blob> 
     images.push({ id, type: image.type, data: base64Of(await image.arrayBuffer()) })
   }
   const { state, prefix, inlineImages } = packState(snapshot.state, sources)
-  const backup = new Blob([JSON.stringify({ format: FORMAT, version: VERSION, snapshot: { version: snapshot.version, state, images, prefix, inlineImages } })], { type: 'application/json' })
+  const backup = new Blob([JSON.stringify({ format: FORMAT, version: VERSION, snapshot: {
+    version: snapshot.version, state, images, prefix, inlineImages, ...(snapshot.name ? { name: snapshot.name } : {}),
+  } })], { type: 'application/json' })
   if (backup.size > MAX_FILE_BYTES) throw new Error('备份超过 96 MB，请减少图片体积。')
   return backup
 }
@@ -163,7 +165,7 @@ export async function decodeDraftBackup(file: Blob): Promise<DraftSnapshot> {
   if (!object(parsed) || parsed.format !== FORMAT || (parsed.version !== 1 && parsed.version !== VERSION) || !object(parsed.snapshot)) {
     throw new Error('这不是此工具支持的备份版本。')
   }
-  const { version, state, images: entries, prefix, inlineImages } = parsed.snapshot
+  const { version, state, images: entries, prefix, inlineImages, name } = parsed.snapshot
   if (!Array.isArray(entries) || entries.length > MAX_IMAGES) throw new Error('备份图片清单无效。')
   const images = new Map<string, Blob>()
   for (const entry of entries as unknown[]) {
@@ -174,7 +176,12 @@ export async function decodeDraftBackup(file: Blob): Promise<DraftSnapshot> {
     await withDecodedImage(image, () => undefined)
     images.set(entry.id, image)
   }
-  const snapshot = { version, state: parsed.version === VERSION ? unpackState(state, prefix, inlineImages) : state, images }
+  const snapshot = {
+    version,
+    state: parsed.version === VERSION ? unpackState(state, prefix, inlineImages) : state,
+    images,
+    ...(name !== undefined ? { name } : {}),
+  }
   const sources = new Set<string>()
   if (!isSnapshot(snapshot, true, sources)) throw new Error('备份内容不完整，或含不支持的正文格式。')
   await validateInlineImages(sources)

@@ -92,9 +92,17 @@ try {
     if (name !== '腾讯') await a.button('完成编辑').click()
   }
   await a.page.evaluate(([key, value]) => localStorage.setItem(key, value), [aiStorageKey, originSettings])
+  await a.button('草稿箱').click()
+  await a.page.locator('.draft-library-popover__actions button[aria-label^="重命名草稿："]').first().click()
+  const rename = a.page.getByRole('textbox', { name: '草稿名' })
+  await rename.fill('备份命名稿')
+  await rename.press('Enter')
+  await a.page.getByText('已重命名为「备份命名稿」。').waitFor()
+  await a.page.keyboard.press('Escape')
   const file = await a.download()
   assert.match(file.suggestedFilename(), /\.typeset\.json$/u)
   const exported = await readFile(await file.path(), 'utf8')
+  assert.equal(JSON.parse(exported).snapshot.name, '备份命名稿')
   assert(!exported.includes(aiStorageKey) && !exported.includes('fixture-origin-never-sent'))
   assert(exported.includes('腾讯即时修改') && exported.includes('公众号手稿版'))
 
@@ -179,6 +187,11 @@ try {
   assert(approved())
   assert.equal(await b.page.evaluate((key) => localStorage.getItem(key), aiStorageKey), destinationSettings)
   assert.equal(await b.source.inputValue(), markdown)
+  await b.button('草稿箱').click()
+  const restoredName = b.page.getByRole('button', { name: '备份命名稿', exact: true })
+  await restoredName.waitFor()
+  assert.equal(await restoredName.getAttribute('aria-current'), 'true', '备份中的草稿名应随恢复生效')
+  await b.page.keyboard.press('Escape')
   for (const [name, value] of expected) {
     await b.page.getByRole('tab', { name: new RegExp(name) }).click()
     assert.equal(await b.headline().innerText(), `${name}手稿版`)
@@ -325,5 +338,5 @@ try {
   console.log(`六平台联动双图备份：${Buffer.byteLength(large)} 字节，恢复后图片可解码`)
   assert.deepEqual(requests, [])
   assert.deepEqual(pages, [])
-  console.log('整稿备份：六平台手改、模板、跨浏览器恢复、图片去重、SVG 转换、v1/v2、AI 隔离、坏包拒绝、取消、写盘失败和双标签冲突通过')
+  console.log('整稿备份：六平台手改、模板、跨浏览器恢复、草稿名、图片去重、SVG 转换、v1/v2、AI 隔离、坏包拒绝、取消、写盘失败和双标签冲突通过')
 } finally { await browser.close() }

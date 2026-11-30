@@ -225,7 +225,8 @@ export function StudioApp({ api }: { readonly api: StudioApi }) {
 
         <div className="topbar__actions">
           <DraftLibraryControl disabled={(api.activeDraftId === null && !unreadableDraft) || api.restoringBackup} busy={api.changingDraft || typesetting}
-            drafts={api.drafts} activeId={api.activeDraftId} onRefresh={api.refreshDrafts} onCreate={api.newDraft} onSelect={api.selectDraft} />
+            drafts={api.drafts} activeId={api.activeDraftId} onRefresh={api.refreshDrafts} onCreate={api.newDraft}
+            onSelect={api.selectDraft} onDelete={api.deleteDraft} onRename={api.renameDraft} />
           <DraftBackupControl disabled={loadingDraft || unreadableDraft || api.changingDraft} canExport={state.markdown.trim() !== ''} onExport={api.exportBackup} onRestore={api.importBackup} />
           <button className="btn btn--ghost" type="button" onClick={openAiSettings}>AI 设置</button>
           <button
