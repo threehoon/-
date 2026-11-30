@@ -1,7 +1,7 @@
 import { PLATFORM_IDS, type PlatformId } from '@/core/types'
 import { inspectImageSource, inspectUrl } from '@/core/security/policy'
 import { WECHAT_TEMPLATES } from '@/platforms/wechat/theme'
-import type { StudioState } from './studio-state'
+import type { PublishProgress, StudioState } from './studio-state'
 
 const DATABASE = 'typeset-studio'
 const STORE = 'drafts'
@@ -29,10 +29,12 @@ export interface DraftSnapshot {
   readonly state: DraftState
   readonly images: ReadonlyMap<string, Blob>
   readonly name?: string
+  /** Same-browser workflow metadata; not included in portable article backups. */
+  readonly publishProgress?: PublishProgress
 }
 
 export function draftChanged(previous: StudioState, next: StudioState): boolean {
-  return SAVED_FIELDS.some((field) => previous[field] !== next[field]) &&
+  return (previous.publishProgress !== next.publishProgress || SAVED_FIELDS.some((field) => previous[field] !== next[field])) &&
     (previous.markdown !== '' || next.markdown !== '')
 }
 
@@ -82,7 +84,9 @@ export function captureDraft(state: StudioState, ownedImages: ReadonlyMap<string
     })
   }
   const normalized = normalizeDraftName(name)
-  return { version: VERSION, state: draft, images, ...(normalized ? { name: normalized } : {}) }
+  const { publishProgress } = state
+  return { version: VERSION, state: draft, images, ...(normalized ? { name: normalized } : {}),
+    ...(Object.keys(publishProgress).length ? { publishProgress } : {}) }
 }
 
 // The record is private to this origin, but is still parsed before any saved HTML reaches the DOM.
@@ -130,6 +134,11 @@ const warnings = (value: unknown): boolean => Array.isArray(value) && value.ever
   text(entry.excerpt) && (entry.locations === undefined || (Array.isArray(entry.locations) && entry.locations.every(location))))
 const platformRecord = (value: unknown, valid: (entry: unknown, id: string) => boolean): boolean =>
   record(value) && Object.entries(value).every(([id, entry]) => platform(id) && valid(entry, id))
+
+function readPublishProgress(value: unknown): PublishProgress {
+  return record(value) ? Object.fromEntries(Object.entries(value).filter(([id, status]) =>
+    platform(id) && (status === 'pending' || status === 'sent' || status === 'changed'))) : {}
+}
 
 export function isSnapshot(value: unknown, portable = false, inlineImages?: Set<string>): value is DraftSnapshot {
   if (!record(value) || value.version !== VERSION || !record(value.state) || !(value.images instanceof Map)) return false
@@ -179,7 +188,7 @@ export function restoreDraft(snapshot: DraftSnapshot, initial: StudioState, owne
       ownedImages.set(url, image)
       return url
     }, portable)
-    return { ...initial, ...state, generation: state.report ? 1 : 0 }
+    return { ...initial, ...state, publishProgress: portable ? {} : readPublishProgress(snapshot.publishProgress), generation: state.report ? 1 : 0 }
   } catch (error) {
     for (const url of urls.values()) {
       URL.revokeObjectURL(url)

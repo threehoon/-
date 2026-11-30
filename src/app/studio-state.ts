@@ -1,10 +1,12 @@
-import type {
-  PlatformId,
-  RenderedDocument,
-  RenderFailure,
-  TypesetReport,
-  WechatTemplateId,
+import {
+  PLATFORM_IDS,
+  type PlatformId,
+  type RenderedDocument,
+  type RenderFailure,
+  type TypesetReport,
+  type WechatTemplateId,
 } from '@/core/types'
+import { stripArticleSourceMarkers } from '@/core/render/source-markers'
 import { DEFAULT_WECHAT_TEMPLATE_ID } from '@/platforms/wechat/theme'
 
 /**
@@ -21,6 +23,20 @@ export type StudioStatus =
   | 'parse-error'
 
 export type CopyKind = 'title' | 'body'
+export type PublishStatus = 'pending' | 'sent' | 'changed'
+export type PublishProgress = Readonly<Partial<Record<PlatformId, PublishStatus>>>
+export type PublishProgressUpdate = Exclude<PublishStatus, 'changed'> | null
+export const PUBLISH_STATUS_LABEL: Readonly<Record<PublishStatus, string>> = {
+  pending: '待发',
+  sent: '已发',
+  changed: '发出后有改动',
+}
+
+export function nextPublishPlatform(active: PlatformId, progress: PublishProgress): PlatformId | undefined {
+  const position = PLATFORM_IDS.indexOf(active)
+  return [...PLATFORM_IDS.slice(position + 1), ...PLATFORM_IDS.slice(0, position)]
+    .find((id) => progress[id] === 'pending' || progress[id] === 'changed')
+}
 
 /** 复制失败时保留的内容：用户可全选后手动粘贴，界面不报假成功。 */
 export interface ManualCopy {
@@ -99,10 +115,13 @@ export interface StudioState {
   readonly bodyPatches: Readonly<Partial<Record<PlatformId, BodyPatch>>>
   readonly boundAssets: Readonly<Record<string, string>>
   readonly liveLink: LiveLink | null
+  readonly publishProgress: PublishProgress
 }
 
 export type StudioEvent =
   | { readonly type: 'source/changed'; readonly markdown: string }
+  | { readonly type: 'publish/updated'; readonly platform: PlatformId; readonly status: PublishProgressUpdate; readonly advance?: boolean }
+  | { readonly type: 'publish/targets-set'; readonly selected: boolean }
   | { readonly type: 'title/edited'; readonly platform: PlatformId; readonly generation: number; readonly value: string }
   | { readonly type: 'platform/changed'; readonly platform: PlatformId }
   | {
@@ -181,6 +200,7 @@ export function createInitialState(init: StudioInit): StudioState {
     bodyPatches: {},
     boundAssets: {},
     liveLink: null,
+    publishProgress: {},
   }
 }
 
@@ -191,6 +211,29 @@ function withSourceChange(state: StudioState, patch: Partial<StudioState>): Stud
 
 export function studioReducer(state: StudioState, event: StudioEvent): StudioState {
   switch (event.type) {
+    case 'publish/updated': {
+      const { platform, status, advance } = event
+      if (advance && platform !== state.platform) return state
+      const previous = state.publishProgress[platform]
+      if ((status ?? undefined) === previous) return state
+      if (status === 'sent' && selectCopyBlockReason({ ...state, platform }) !== null) return state
+      const publishProgress = { ...state.publishProgress }
+      if (status === null) delete publishProgress[platform]
+      else publishProgress[platform] = status
+      const updated = { ...state, publishProgress }
+      const next = advance && status === 'sent' ? nextPublishPlatform(platform, publishProgress) : undefined
+      return next ? studioReducer(updated, { type: 'platform/changed', platform: next }) : updated
+    }
+    case 'publish/targets-set': {
+      if (!event.selected) {
+        return Object.keys(state.publishProgress).length ? { ...state, publishProgress: {} } : state
+      }
+      const missing = PLATFORM_IDS.filter((id) => state.publishProgress[id] === undefined)
+      if (!missing.length) return state
+      const publishProgress = { ...state.publishProgress }
+      for (const id of missing) publishProgress[id] = 'pending'
+      return { ...state, publishProgress }
+    }
     case 'source/changed': {
       if (state.sourceLocked || event.markdown === state.markdown) {
         return state
@@ -373,6 +416,7 @@ export function studioReducer(state: StudioState, event: StudioEvent): StudioSta
           bodyPatches: {},
           typesetBaselines: {},
           retainedDocuments: {},
+          publishProgress: {},
           generation: state.generation + 1,
           pendingRevision: null,
           typesetting: false,
@@ -550,6 +594,24 @@ function selectDocument(state: StudioState, platform: PlatformId): RenderedDocum
 
 export function selectActiveDocument(state: StudioState): RenderedDocument | null {
   return selectDocument(state, state.platform)
+}
+
+/** Compare the applied documents after live-link propagation, not the template trial. */
+export function reconcilePublishProgress(previous: StudioState, next: StudioState): StudioState {
+  if (previous.report === next.report && previous.retainedDocuments === next.retainedDocuments &&
+    previous.bodyPatches === next.bodyPatches && previous.titleOverrides === next.titleOverrides) return next
+  let changed: Partial<Record<PlatformId, PublishStatus>> | undefined
+  for (const id of PLATFORM_IDS) {
+    if (next.publishProgress[id] !== 'sent') continue
+    const before = selectDocument(previous, id)
+    const after = selectDocument(next, id)
+    if (before && after && (before.title !== after.title || before.plainText !== after.plainText ||
+      (before.html !== after.html && stripArticleSourceMarkers(before.html) !== stripArticleSourceMarkers(after.html)))) {
+      changed ??= { ...next.publishProgress }
+      changed[id] = 'changed'
+    }
+  }
+  return changed ? { ...next, publishProgress: changed } : next
 }
 
 export function selectActiveFailure(state: StudioState): RenderFailure | null {

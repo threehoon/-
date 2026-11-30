@@ -107,6 +107,35 @@ export interface PreviewPanelProps {
   readonly onOpenAiSettings?: () => void
 }
 
+/** 输入法候选不是成稿，不进入联动、自动保存或发稿进度。 */
+function PlatformTitleInput({ value, onEdit }: { readonly value: string; readonly onEdit: (value: string) => void }) {
+  const composing = useRef(false)
+  const [candidate, setCandidate] = useState<string | null>(null)
+  return (
+    <div className="article-title-field">
+      <label className="field__label" htmlFor="platform-article-title">当前平台标题</label>
+      <input className="field__input" id="platform-article-title" type="text"
+        value={candidate ?? value} placeholder="填写当前平台的标题（可留空）"
+        onCompositionStart={(event) => {
+          composing.current = true
+          setCandidate(event.currentTarget.value)
+        }}
+        onChange={(event) => {
+          const next = event.currentTarget.value
+          if (composing.current) setCandidate(next)
+          else if (next !== value) onEdit(next)
+        }}
+        onCompositionEnd={(event) => {
+          if (!composing.current) return
+          composing.current = false
+          setCandidate(null)
+          const next = event.currentTarget.value
+          if (event.data !== '' && next !== value) onEdit(next)
+        }} />
+    </div>
+  )
+}
+
 /**
  * 预览区：空稿引导 / 排版中 / 单平台失败 / 输出过期 / 未验证声明都在这里落地。
  * 成稿工具留在正文滚动区外；预览只显示已排版或编辑后的正文。
@@ -324,17 +353,7 @@ export function PreviewPanel({
                   warnings={canCheck ? compatibilityWarnings : NO_WARNINGS}
                 />
                 {editing && onTitleEdit ? (
-                  <div className="article-title-field">
-                    <label className="field__label" htmlFor="platform-article-title">当前平台标题</label>
-                    <input
-                      className="field__input"
-                      id="platform-article-title"
-                      type="text"
-                      value={titleInput}
-                      onChange={(event) => onTitleEdit(event.currentTarget.value)}
-                      placeholder="填写当前平台的标题（可留空）"
-                    />
-                  </div>
+                  <PlatformTitleInput key={`${platform.id}:${generation}`} value={titleInput} onEdit={onTitleEdit} />
                 ) : document.title === null ? null : (
                   <h2 className="article-title" style={{ fontFamily: DEFAULT_ARTICLE_FONT }}>{document.title}</h2>
                 )}

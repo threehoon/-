@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type CSSProperties } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { WorkspaceDivider } from '@/app/WorkspaceDivider'
 import { DraftBackupControl } from '@/app/DraftBackupControl'
 import { DraftLibraryControl } from '@/app/DraftLibraryControl'
@@ -9,6 +9,7 @@ import { formatClock } from '@/app/text'
 import { Icon } from '@/components/Icon'
 import { CopyActions } from '@/features/actions/CopyActions'
 import { LiveLinkControl } from '@/features/actions/LiveLinkControl'
+import { PublishProgressControl } from '@/features/actions/PublishProgressControl'
 import { PlatformTabs } from '@/features/preview/PlatformTabs'
 import { WechatTemplatePicker } from '@/features/preview/WechatTemplatePicker'
 import { platformTabId } from '@/features/preview/panel-ids'
@@ -105,6 +106,13 @@ export function StudioApp({ api }: { readonly api: StudioApi }) {
     readonly platform: PlatformId
   } | null>(null)
   const focused = api.document !== null && focusedArticle?.generation === state.generation && focusedArticle.platform === state.platform
+  const publishTabToFocus = useRef<PlatformId | undefined>(undefined)
+  useLayoutEffect(() => {
+    const next = publishTabToFocus.current
+    publishTabToFocus.current = undefined
+    // Assistive technology should encounter the new tab already selected when focus arrives.
+    if (next === state.platform) window.document.getElementById(platformTabId(next))?.focus()
+  }, [state.platform])
   const changeFocus = useCallback((enabled: boolean) => {
     setFocusedArticle(enabled ? { generation: state.generation, platform: state.platform } : null)
   }, [state.generation, state.platform])
@@ -275,14 +283,28 @@ export function StudioApp({ api }: { readonly api: StudioApi }) {
         <WorkspaceDivider preferredShare={sourceShare} onShareChange={setSourceShare} hidden={focused} />
 
         <section className="panel panel--preview" aria-label="成稿与复制">
-          <div hidden={focused}>
+          <div className="platform-strip" hidden={focused}>
             <PlatformTabs
               platforms={api.platforms}
               activeId={state.platform}
               failedIds={failed}
               panelId={PANEL_ID}
+              publishProgress={state.publishProgress}
               onSelect={api.selectPlatform}
             />
+            {state.report !== null || Object.keys(state.publishProgress).length > 0 ? (
+              <PublishProgressControl key={api.activeDraftId ?? 'active'}
+                platforms={api.platforms} activeId={state.platform} progress={state.publishProgress}
+                draftStatus={api.draftStatus} onRetrySave={api.retryDraftSave}
+                markBlockReason={api.copyBlockReason}
+                onUpdate={(id, status, advance) => {
+                  const next = api.updatePublishProgress(id, status, advance)
+                  if (next) publishTabToFocus.current = next
+                }} onSetAllTargets={api.setAllPublishTargets} onNext={(id) => {
+                  api.selectPlatform(id)
+                  publishTabToFocus.current = id
+                }} />
+            ) : null}
           </div>
 
           <div

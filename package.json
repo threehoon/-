@@ -18,6 +18,7 @@
     "test:check-browser": "node scripts/verify-draft-check.mjs",
     "test:copy-bar-browser": "node scripts/verify-copy-bar.mjs",
     "test:publish-review-browser": "node scripts/verify-publish-review.mjs",
+    "test:publish-progress-browser": "node scripts/verify-publish-progress.mjs",
     "test:live-link-browser": "node scripts/verify-live-link.mjs",
     "test:templates-browser": "node scripts/verify-wechat-templates.mjs",
     "test:watch": "vitest",

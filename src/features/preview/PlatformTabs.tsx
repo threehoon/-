@@ -1,6 +1,7 @@
 import { useRef } from 'react'
 import type { KeyboardEvent } from 'react'
 import type { PlatformDefinition, PlatformId } from '@/core/types'
+import { PUBLISH_STATUS_LABEL, type PublishProgress } from '@/app/studio-state'
 import { platformTabId } from './panel-ids'
 
 export interface PlatformTabsProps {
@@ -8,6 +9,7 @@ export interface PlatformTabsProps {
   readonly activeId: PlatformId
   readonly failedIds: readonly PlatformId[]
   readonly panelId: string
+  readonly publishProgress?: PublishProgress
   readonly onSelect: (id: PlatformId) => void
 }
 
@@ -20,6 +22,7 @@ export function PlatformTabs({
   activeId,
   failedIds,
   panelId,
+  publishProgress,
   onSelect,
 }: PlatformTabsProps) {
   const buttons = useRef<Array<HTMLButtonElement | null>>([])
@@ -67,6 +70,7 @@ export function PlatformTabs({
       {platforms.map((platform, index) => {
         const selected = platform.id === activeId
         const failed = failedIds.includes(platform.id)
+        const progress = publishProgress?.[platform.id]
         return (
           <button
             key={platform.id}
@@ -77,7 +81,9 @@ export function PlatformTabs({
             className="platform-tab"
             type="button"
             role="tab"
-            title={platform.articleLabel}
+            title={progress ? `${platform.articleLabel} · ${PUBLISH_STATUS_LABEL[progress]}` : platform.articleLabel}
+            aria-description={progress ? PUBLISH_STATUS_LABEL[progress] : undefined}
+            data-publish-progress={progress}
             aria-selected={selected}
             aria-controls={panelId}
             tabIndex={selected ? 0 : -1}
@@ -90,6 +96,11 @@ export function PlatformTabs({
           >
             <span className="platform-tab__name">{platform.shortName}</span>
             <span className="platform-tab__meta">{platform.articleLabel}</span>
+            {progress ? (
+              <span className="platform-tab__publish-mark" aria-hidden="true">
+                {progress === 'sent' ? '✓' : progress === 'changed' ? '!' : '○'}
+              </span>
+            ) : null}
             {failed ? (
               <span className="platform-tab__flag">
                 <span className="platform-tab__flag-mark" aria-hidden="true" />

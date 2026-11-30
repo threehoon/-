@@ -25,6 +25,7 @@ import {
   hasPlatformEdits,
   isEmptyDraft,
   isSyncedBodyPatch,
+  reconcilePublishProgress,
   selectActiveDocument,
   selectActiveFailure,
   selectCopyBlockReason,
@@ -36,7 +37,7 @@ import {
   selectTemplateEditConflict,
   studioReducer,
 } from './studio-state'
-import type { BodyPatch, CopyKind, StudioEvent, StudioState, StudioStatus } from './studio-state'
+import type { BodyPatch, CopyKind, PublishProgressUpdate, StudioEvent, StudioState, StudioStatus } from './studio-state'
 import { escapeHtml, reasonOf } from './text'
 import { captureDraft, draftChanged, restoreDraft, type DraftStore, type DraftSummary } from './draft-store'
 import { decodeDraftBackup, downloadDraftBackup, encodeDraftBackup } from './draft-backup'
@@ -55,6 +56,7 @@ export interface StudioApi {
   readonly state: StudioState
   readonly status: StudioStatus
   readonly draftStatus: DraftStatus
+  readonly retryDraftSave: () => void
   readonly restoringBackup: boolean
   readonly changingDraft: boolean
   readonly drafts: readonly DraftSummary[]
@@ -86,6 +88,8 @@ export interface StudioApi {
   readonly editTitle: (value: string) => void
   readonly titleInput: string
   readonly selectPlatform: (platform: StudioState['platform']) => void
+  readonly updatePublishProgress: (platform: PlatformId, status: PublishProgressUpdate, advance?: boolean) => PlatformId | undefined
+  readonly setAllPublishTargets: (selected: boolean) => void
   readonly selectTemplate: (template: WechatTemplateId) => string | null
   readonly editBody: (html: string, plainText: string) => void
   readonly hasPlatformEdits: boolean
@@ -176,8 +180,12 @@ export function useStudio(ports: StudioPorts): StudioApi {
     create: createDraftRecord, switchTo: switchDraftRecord, remove: removeDraftRecord, refresh: refreshDrafts,
     rename: renameDraftRecord, currentName: currentDraftName,
   } = useDraftPersistence(restore)
-  const commit = useCallback((next: StudioState, previous: StudioState) => {
-    if (replacingDraft.current || next === previous) return
+  const retryDraftSave = useCallback(() => {
+    if (draftStatus === 'save-error' && !replacingDraft.current) save(stateRef.current, ownedObjectUrls.current)
+  }, [draftStatus, save])
+  const commit = useCallback((updated: StudioState, previous: StudioState) => {
+    if (replacingDraft.current || updated === previous) return
+    const next = reconcilePublishProgress(previous, updated)
     stateRef.current = next
     setState(next)
     if (draftChanged(previous, next)) save(next, ownedObjectUrls.current)
@@ -356,6 +364,17 @@ export function useStudio(ports: StudioPorts): StudioApi {
 
   const selectPlatform = useCallback((platform: StudioState['platform']) => {
     dispatch({ type: 'platform/changed', platform })
+  }, [dispatch])
+
+  const updatePublishProgress = useCallback((platform: PlatformId, status: PublishProgressUpdate, advance = false) => {
+    const before = stateRef.current.platform
+    dispatch({ type: 'publish/updated', platform, status, advance })
+    const after = stateRef.current.platform
+    return before !== after ? after : undefined
+  }, [dispatch])
+
+  const setAllPublishTargets = useCallback((selected: boolean) => {
+    dispatch({ type: 'publish/targets-set', selected })
   }, [dispatch])
 
   const runTypeset = useCallback(() => {
@@ -739,6 +758,7 @@ export function useStudio(ports: StudioPorts): StudioApi {
     state,
     status: selectStatus(state),
     draftStatus,
+    retryDraftSave,
     restoringBackup,
     changingDraft,
     drafts,
@@ -770,6 +790,8 @@ export function useStudio(ports: StudioPorts): StudioApi {
     editTitle,
     titleInput: titleOverride ?? document?.title ?? '',
     selectPlatform,
+    updatePublishProgress,
+    setAllPublishTargets,
     selectTemplate,
     editBody,
     hasPlatformEdits: hasPlatformEdits(state),

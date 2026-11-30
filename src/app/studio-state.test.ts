@@ -80,6 +80,59 @@ function typedState(): StudioState {
   ])
 }
 
+describe('工作台状态机 · 发稿进度', () => {
+  it('标记已发并请求前进时，环回跳过未选和已发项，打开需要重发的平台', () => {
+    const base: StudioState = {
+      ...typedState(), platform: 'toutiao',
+      publishProgress: { wechat: 'changed', toutiao: 'pending', sohu: 'sent' },
+    }
+    const event = { type: 'publish/updated', platform: 'toutiao', status: 'sent', advance: true } as const
+    const advanced = studioReducer(base, event)
+    expect(advanced).toMatchObject({ platform: 'wechat', publishProgress: { wechat: 'changed', toutiao: 'sent', sohu: 'sent' } })
+    expect(studioReducer(advanced, event)).toBe(advanced)
+  })
+
+  it('撤销、未能标记以及没有下个目标时不跳转', () => {
+    const event = { type: 'publish/updated', platform: 'wechat', status: 'sent', advance: true } as const
+    const base: StudioState = { ...typedState(), publishProgress: { wechat: 'pending', toutiao: 'sent' } }
+    const last = studioReducer(base, event)
+    expect(last).toMatchObject({ platform: 'wechat', publishProgress: { wechat: 'sent', toutiao: 'sent' } })
+    expect(studioReducer(last, { ...event, status: 'pending' }).platform).toBe('wechat')
+    const blocked: StudioState = { ...base, typesetting: true, publishProgress: { wechat: 'pending', toutiao: 'pending' } }
+    expect(studioReducer(blocked, event)).toBe(blocked)
+  })
+
+  it('可直接把当前未选平台标为已发，不影响其他平台', () => {
+    const initial = typedState()
+    const event = { type: 'publish/updated', platform: 'wechat', status: 'sent' } as const
+    expect(studioReducer(initial, event).publishProgress).toEqual({ wechat: 'sent' })
+    const empty = createInitialState({ platform: 'wechat' })
+    expect(studioReducer(empty, event)).toBe(empty)
+  })
+
+  it('批量全选保留已有已发和改稿记录，全部取消只清除进度', () => {
+    const base: StudioState = { ...typedState(), publishProgress: { wechat: 'sent', toutiao: 'changed' } }
+    const action = { type: 'publish/targets-set', selected: true } as const
+    const all = studioReducer(base, action)
+    expect(all.publishProgress).toEqual({
+      wechat: 'sent', toutiao: 'changed', sohu: 'pending', baijiahao: 'pending', zhihu: 'pending', qq: 'pending',
+    })
+    expect(studioReducer(all, action)).toBe(all)
+    const cleared = studioReducer(all, { ...action, selected: false })
+    expect(cleared).toEqual({ ...all, publishProgress: {} })
+  })
+
+  it('只跟踪手动选的目标，复制不改变发稿状态', () => {
+    const state = runEvents([
+      { type: 'publish/updated', platform: 'wechat', status: 'pending' },
+      { type: 'copy/succeeded', platform: 'wechat', kind: 'body', mode: 'rich-text' },
+    ], typedState())
+    expect(state).toMatchObject({ publishProgress: { wechat: 'pending' } })
+    const marked = studioReducer(state, { type: 'publish/updated', platform: 'wechat', status: 'sent' })
+    expect(marked).toMatchObject({ publishProgress: { wechat: 'sent' } })
+  })
+})
+
 describe('工作台状态机 · 空稿与就绪', () => {
   it('没有任何源稿时是空稿状态，并说明为什么不能复制', () => {
     const state = createInitialState({ platform: 'wechat' })
