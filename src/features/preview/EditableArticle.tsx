@@ -57,7 +57,10 @@ interface LayoutPosition {
   readonly range: Range | null
   readonly backwards: boolean
   readonly readingAnchor: Range | null
+  readonly block: { path: readonly number[]; lineOffset: number } | null
   readonly top: number
+  readonly scrollTop: number
+  readonly pageScroll: number
 }
 
 function rangeIn(article: HTMLElement): Range | null {
@@ -105,28 +108,48 @@ function previewScroll(article: HTMLElement): HTMLElement | null {
   return article.closest('.preview__scroll')
 }
 
+function readingViewport(scroller: HTMLElement) {
+  const view = scroller.ownerDocument.defaultView
+  const bounds = scroller.getBoundingClientRect()
+  let top = Math.max(0, bounds.top)
+  const bottom = Math.min(view?.innerHeight ?? bounds.bottom, bounds.bottom)
+  const panel = scroller.closest('.panel--preview')
+  for (const bar of panel?.querySelectorAll<HTMLElement>('.action-bar__delivery, .ai-locator-host, .publish-review') ?? []) {
+    const box = bar.getBoundingClientRect()
+    if (box.height && box.top <= top + 1 && box.bottom > top && view?.getComputedStyle(bar).position === 'sticky') top = box.bottom
+  }
+  return { top, bottom }
+}
+
 function revealInitialCaret(article: HTMLElement) {
   const view = article.ownerDocument.defaultView
   const scroller = previewScroll(article)
   const selection = rangeIn(article)
-  if (!view || !scroller || !selection?.collapsed || !view.matchMedia?.('(max-width: 899px)').matches) return
+  if (!view || !scroller || !selection?.collapsed) return
   const caretRect = selection.getClientRects?.()[0]
   // An empty editor may not report a caret rectangle; reveal its first line, not the whole article.
   const caretTop = caretRect?.top ?? article.getBoundingClientRect().top
   const caretBottom = caretRect?.bottom ?? caretTop + parseFloat(view.getComputedStyle(article).fontSize)
-  const bounds = scroller.getBoundingClientRect()
+  const { top, bottom } = readingViewport(scroller)
   const nested = scroller.scrollHeight > scroller.clientHeight
-  let top = Math.max(0, bounds.top)
-  const bottom = Math.min(view.innerHeight, bounds.bottom)
-  const panel = scroller.closest('.panel--preview')
-  for (const bar of panel?.querySelectorAll<HTMLElement>('.action-bar__delivery, .ai-locator-host, .publish-review') ?? []) {
-    const box = bar.getBoundingClientRect()
-    if (box.height && box.top <= top + 1 && view.getComputedStyle(bar).position === 'sticky') top = Math.max(top, box.bottom)
-  }
   const delta = caretTop < top ? Math.floor(caretTop - top) : caretBottom > bottom ? Math.ceil(caretBottom - bottom) : 0
   if (!delta) return
   if (nested) scroller.scrollTop += delta
   else view.scrollBy(0, delta)
+}
+
+function blockPosition(article: HTMLElement, range: Range, line: DOMRect): LayoutPosition['block'] {
+  const element = range.startContainer.parentElement
+  const block = element?.closest('p, li, blockquote, h1, h2, h3, h4, h5, h6, pre, td, th, div') ?? element
+  if (!block || block === article || !article.contains(block)) return null
+  const path: number[] = []
+  for (let current = block; current !== article;) {
+    const parent = current.parentElement
+    if (!parent) return null
+    path.push(Array.from(parent.children).indexOf(current))
+    current = parent
+  }
+  return { path: path.reverse(), lineOffset: line.top - block.getBoundingClientRect().top }
 }
 
 function capturePosition(article: HTMLElement, saved: Range | null): LayoutPosition {
@@ -138,36 +161,61 @@ function capturePosition(article: HTMLElement, saved: Range | null): LayoutPosit
   const backwards = Boolean(current && selection && !current.collapsed && (
     selection.anchorNode !== current.startContainer || selection.anchorOffset !== current.startOffset
   ))
-  const fallback = { range, backwards, readingAnchor: null, top: scroller?.scrollTop ?? 0 }
-  if (!scrollBounds) return fallback
+  const fallback = { range, backwards, readingAnchor: null, block: null, top: 0, scrollTop: scroller?.scrollTop ?? 0,
+    pageScroll: article.ownerDocument.defaultView?.scrollY ?? 0 }
+  if (!scroller || !scrollBounds) return fallback
 
+  const viewport = readingViewport(scroller)
   const canvasBounds = article.getBoundingClientRect()
-  const visibleTop = Math.max(0, scrollBounds.top, canvasBounds.top)
-  const visibleBottom = Math.min(scrollBounds.bottom, canvasBounds.bottom, article.ownerDocument.documentElement.clientHeight)
+  const visibleTop = Math.max(viewport.top, canvasBounds.top)
+  const visibleBottom = Math.min(viewport.bottom, canvasBounds.bottom)
   if (visibleTop >= visibleBottom) return fallback
 
-  const selectedLine = current?.cloneRange()
+  function at(anchor: Range | null, y?: number) {
+    const line = anchor?.getClientRects()[0]
+    if (!anchor || !line?.height || line.top < visibleTop - 1 || line.bottom > visibleBottom + 1 ||
+      (y !== undefined && (y < line.top || y > line.bottom))) return null
+    return { ...fallback, readingAnchor: anchor, block: blockPosition(article, anchor, line), top: line.top - viewport.top }
+  }
+
+  const selectedLine = range?.cloneRange()
   selectedLine?.collapse(backwards)
-  const lineRect = selectedLine?.getClientRects()[0]
-  const anchor = selectedLine && lineRect && lineRect.top >= visibleTop && lineRect.bottom <= visibleBottom
-    ? selectedLine
-    : article.ownerDocument.caretRangeFromPoint?.(canvasBounds.left + 8, Math.min(visibleTop + 8, visibleBottom - 1))
-  if (!anchor || !article.contains(anchor.commonAncestorContainer)) return fallback
-  const anchorRect = anchor.getClientRects()[0]
-  return anchorRect ? { range, backwards, readingAnchor: anchor, top: anchorRect.top - Math.max(0, scrollBounds.top) } : fallback
+  const selectedPosition = at(selectedLine ?? null)
+  if (selectedPosition) return selectedPosition
+
+  // A link, image, or paragraph gap may be at the top. Probe bounded visible lines,
+  // never use a browser hit whose caret actually points off screen or into another row.
+  const inset = Math.min(8, canvasBounds.width / 4)
+  for (let y = visibleTop + 4; y < visibleBottom; y += 12) {
+    for (const x of [canvasBounds.left + inset, canvasBounds.left + canvasBounds.width / 2]) {
+      const position = at(dropRange(article, x, y), y)
+      if (position) return position
+    }
+  }
+  return fallback
 }
 
 function restoreReadingPosition(article: HTMLElement, position: LayoutPosition) {
   const scroller = previewScroll(article)
   if (!scroller) return
-  const anchorRect = position.readingAnchor?.getClientRects()[0]
-  if (!anchorRect) {
-    scroller.scrollTop = position.top
+  if (!position.scrollTop && !position.pageScroll) {
+    scroller.scrollTop = 0
     return
   }
-  const change = anchorRect.top - Math.max(0, scroller.getBoundingClientRect().top) - position.top
+  const anchor = position.readingAnchor
+  let lineTop = anchor && anchor.startContainer !== article ? anchor.getClientRects()[0]?.top : undefined
+  if (lineTop === undefined && position.block) {
+    let block: Element | null = article
+    for (const index of position.block.path) block = block?.children.item(index) ?? null
+    if (block) lineTop = block.getBoundingClientRect().top + position.block.lineOffset
+  }
+  if (lineTop === undefined) {
+    scroller.scrollTop = position.scrollTop
+    return
+  }
+  const change = lineTop - readingViewport(scroller).top - position.top
   if (scroller.scrollHeight > scroller.clientHeight) scroller.scrollTop += change
-  else if (position.top >= 0 && change !== 0) article.ownerDocument.defaultView?.scrollBy(0, change)
+  else if (change !== 0) article.ownerDocument.defaultView?.scrollBy(0, change)
 }
 
 export function EditableArticle({ document, template, onEdit, onImageError, hasPlatformEdits, onDiscard, focused, onFocusChange, focusCanvasControl, renderLayout }: ArticleProps) {
@@ -177,6 +225,7 @@ export function EditableArticle({ document, template, onEdit, onImageError, hasP
   const [error, setError] = useState<string | null>(null)
   const [link, setLink] = useState<{ readonly range: Range; readonly url: string } | null>(null)
   const canvas = useRef<HTMLElement>(null)
+  const editButton = useRef<HTMLButtonElement>(null)
   const picker = useRef<HTMLInputElement>(null)
   const caret = useRef<Range | null>(null)
   const typographySelection = useRef<Range | null>(null)
@@ -221,20 +270,30 @@ export function EditableArticle({ document, template, onEdit, onImageError, hasP
 
   useLayoutEffect(() => {
     const article = canvas.current
-    if (!article || !hasEditSession) return
+    if (!article) return
     const position = layoutPosition.current
     layoutPosition.current = null
     const entering = enteringEdit.current
     enteringEdit.current = false
+    if (!hasEditSession) {
+      if (position) {
+        editButton.current?.focus({ preventScroll: true })
+        restoreReadingPosition(article, position)
+      }
+      return
+    }
     if (article.getAttribute('contenteditable') === 'true') {
       // The title input stays mounted across layout changes; leave its caret alone.
       const active = article.ownerDocument.activeElement
       if (active instanceof HTMLInputElement && article.parentElement && active === articleTitleElement(article.parentElement)) return
-      article.focus({ preventScroll: true })
-      const saved = position?.range
+      const saved = entering ? position?.readingAnchor : position?.range
+      const waitForClick = entering && !saved && Boolean(position?.scrollTop ||
+        (position?.pageScroll && article.getBoundingClientRect().top < 0))
+      if (waitForClick) previewScroll(article)?.focus({ preventScroll: true })
+      else article.focus({ preventScroll: true })
       if (saved && !composing.current && article.contains(saved.commonAncestorContainer)) {
         const selection = article.ownerDocument.getSelection()
-        const [base, baseOffset, extent, extentOffset] = position.backwards
+        const [base, baseOffset, extent, extentOffset] = !entering && position?.backwards
           ? [saved.endContainer, saved.endOffset, saved.startContainer, saved.startOffset] as const
           : [saved.startContainer, saved.startOffset, saved.endContainer, saved.endOffset] as const
         if (selection && (selection.anchorNode !== base || selection.anchorOffset !== baseOffset ||
@@ -246,7 +305,7 @@ export function EditableArticle({ document, template, onEdit, onImageError, hasP
       previewScroll(article)?.focus({ preventScroll: true })
     }
     if (position) restoreReadingPosition(article, position)
-    if (entering) revealInitialCaret(article)
+    if (entering && article.ownerDocument.activeElement === article) revealInitialCaret(article)
   }, [hasEditSession, focused])
 
   const refreshTypography = useCallback((article: HTMLElement, range: Range | null) => {
@@ -523,13 +582,16 @@ export function EditableArticle({ document, template, onEdit, onImageError, hasP
 
   const action = onEdit ? (
     <button
+      ref={editButton}
       type="button"
       className={`btn ${editing ? 'btn--ghost' : 'btn--secondary'}`}
       aria-controls="platform-article"
       disabled={reading}
+      onMouseDown={(event) => event.preventDefault()}
       onClick={() => {
         setError(null)
         setLink(null)
+        if (canvas.current) layoutPosition.current = capturePosition(canvas.current, caret.current)
         if (editing) {
           if (canvas.current) update(canvas.current)
           caret.current = null

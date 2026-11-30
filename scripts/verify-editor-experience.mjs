@@ -6,8 +6,7 @@ import { resetWorkbench } from './reset-workbench.mjs'
 const commandKey = process.platform === 'darwin' ? 'Meta' : 'Control'
 const CJK_DRAFT = '# 性能样稿\n\n' + ('字'.repeat(100) + '\n\n').repeat(100)
 const EDIT_LIMIT_MS = 300
-const SPLIT_PAPER_WIDTH = 760
-const DEFAULT_FOCUS_WIDTH = 800
+const DEFAULT_PAPER_WIDTH = 677
 
 export async function verifyEditorExperience({ page, context, source, trigger, copyBody, shot, png }) {
   const openEditor = page.getByRole('button', { name: '编辑正文', exact: true })
@@ -563,7 +562,7 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
     await openFocus.click()
     assert(await editor.evaluate((el) => window.qaOriginalEditor === el), '专注模式重新挂载了编辑器')
     assert.deepEqual(await selection(), selectionBefore, '进入专注丢失光标选区或焦点')
-    near((await canvas.boundingBox()).width, DEFAULT_FOCUS_WIDTH, '专注模式没有使用独立的默认画布宽度')
+    near((await canvas.boundingBox()).width, DEFAULT_PAPER_WIDTH, '专注模式没有使用默认画布宽度')
     assert(await tools.evaluate((el) => !el.closest('.preview__scroll')))
     await page.keyboard.insertText('已在专注修改')
     const modified = paragraphs[30].replace(/^.{4}/u, '已在专注修改')
@@ -609,6 +608,141 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
     await shot('19-returned-from-focus-1440')
   })
 
+  async function paperGeometry() {
+    return article.evaluate((el) => {
+      const frame = el.closest('.preview-canvas').getBoundingClientRect()
+      const scroller = el.closest('.preview__scroll')
+      const left = scroller.getBoundingClientRect().left + scroller.clientLeft
+      const body = el.getBoundingClientRect()
+      return {
+        frameX: frame.left, frameWidth: frame.width,
+        bodyX: body.left, bodyWidth: body.width,
+        centerOffset: (frame.left + frame.width / 2) - (left + scroller.clientWidth / 2),
+      }
+    })
+  }
+
+  function assertSamePaper(reading, editing) {
+    for (const { frameWidth, centerOffset } of [reading, editing]) {
+      assert(frameWidth <= DEFAULT_PAPER_WIDTH + 1, `画布超过 ${DEFAULT_PAPER_WIDTH}px 上限：${frameWidth}px`)
+      near(centerOffset, 0, '画布未在滚动区内居中')
+    }
+    near(editing.frameX, reading.frameX, '预览和普通编辑的画布横向跳动')
+    near(editing.frameWidth, reading.frameWidth, '预览和普通编辑的画布宽度不一致')
+    near(editing.bodyX, reading.bodyX, '预览和普通编辑的正文版心横向跳动')
+    near(editing.bodyWidth, reading.bodyWidth, '预览和普通编辑的正文版心宽度不一致')
+  }
+
+  for (const [width, entry] of [[1440, 'mouse'], [1200, 'keyboard'], [390, 'mouse']]) await scenario(`edit-in-place-${width}-${entry}`, async () => {
+    await page.setViewportSize({ width, height: 800 })
+    const title = '同宽原位编辑验收'
+    const draft = `# ${title}\n\n` + Array.from({ length: 36 }, (_, i) =>
+      `第 ${i + 1} 段：排版确认后先核对工作交接记录，再按照负责人标注检查验收时间。现场如有变化，请补充检查结果与处理说明，并在当天归档。`,
+    ).join('\n\n')
+    const titleField = page.getByRole('textbox', { name: '当前平台标题', exact: true })
+    const heading = canvas.getByRole('heading', { name: title, level: 2, exact: true })
+    const finish = page.getByRole('button', { name: '完成编辑', exact: true })
+    const anchorIndex = 13
+    const activate = (button) => entry === 'keyboard' ? button.press('Enter') : button.click()
+    const inViewport = (button) => button.evaluate((el) => {
+      const r = el.getBoundingClientRect()
+      return r.width > 0 && r.height > 0 && r.top >= 0 && r.bottom <= innerHeight &&
+        el.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))
+    })
+    await render(draft)
+    await heading.waitFor()
+    assert.equal(await titleField.count(), 0)
+    const original = await article.locator('p').allTextContents()
+    const reading = await paperGeometry()
+    // Put focus on the keyboard entry before scrolling, as with Tab then a wheel scroll.
+    if (entry === 'keyboard') await openEditor.focus()
+    await article.locator('p').nth(anchorIndex).evaluate((el) => {
+      const scroller = el.closest('.preview__scroll')
+      const target = el.getBoundingClientRect()
+      const viewport = scroller.getBoundingClientRect()
+      const nested = scroller.scrollHeight > scroller.clientHeight
+      const middle = nested ? (Math.max(0, viewport.top) + Math.min(innerHeight, viewport.bottom)) / 2 : innerHeight / 2
+      const delta = target.top + target.height / 2 - middle
+      if (nested) scroller.scrollTop += delta
+      else window.scrollBy(0, delta)
+    })
+    await frame()
+
+    const position = () => article.evaluate((el, index) => {
+      const scroller = el.closest('.preview__scroll')
+      const viewport = scroller.getBoundingClientRect()
+      const delivery = scroller.closest('.panel--preview').querySelector('.action-bar__delivery')
+      const review = scroller.querySelector('.publish-review')
+      const stickyBottom = (el) => getComputedStyle(el).position === 'sticky' ? el.getBoundingClientRect().bottom : 0
+      const top = Math.max(0, viewport.top, stickyBottom(delivery), stickyBottom(review))
+      const bottom = Math.min(innerHeight, viewport.top + scroller.clientHeight)
+      const paragraphs = [...el.querySelectorAll('p')]
+      const anchor = paragraphs[index].getBoundingClientRect()
+      const visible = paragraphs.flatMap((p, i) => {
+        const rect = p.getBoundingClientRect()
+        return rect.top < bottom && rect.bottom > top ? [i] : []
+      })
+      const current = getSelection()
+      const node = current.anchorNode
+      const paragraph = (node?.nodeType === Node.ELEMENT_NODE ? node : node?.parentElement)?.closest('p')
+      const caretIndex = paragraphs.indexOf(paragraph)
+      const caret = current.rangeCount && current.getRangeAt(0).getClientRects()[0]
+      let offset = -1
+      if (caretIndex >= 0) {
+        const prefix = document.createRange()
+        prefix.selectNodeContents(paragraph)
+        prefix.setEnd(node, current.anchorOffset)
+        offset = prefix.toString().length
+      }
+      return {
+        visible, anchorTop: anchor.top - top, anchorHeight: anchor.height, scrollTop: scroller.scrollTop || window.scrollY,
+        focused: document.activeElement === el, collapsed: current.isCollapsed, caretIndex, offset,
+        caretVisible: Boolean(caret?.height && caret.top >= top - 1 && caret.bottom <= bottom + 1),
+      }
+    }, anchorIndex)
+
+    const before = await position()
+    assert(before.scrollTop > 0 && before.visible.includes(anchorIndex) && !before.visible.includes(0),
+      `测试没有先滚到长稿中段：${JSON.stringify(before)}`)
+    if (width < 900) assert(await inViewport(openEditor), '窄屏读到长稿中段时，「编辑正文」仍须可按，不能先滚回篇首')
+    await activate(openEditor)
+    await editor.waitFor()
+    await frame()
+    const entered = await position()
+    assert(entered.focused && entered.collapsed && entered.caretVisible && before.visible.includes(entered.caretIndex),
+      `开启编辑未把光标放在此前可见正文：${JSON.stringify({ before, entered })}`)
+    const marker = '【现场补记】'
+    const expected = [...original]
+    const paragraph = expected[entered.caretIndex]
+    expected[entered.caretIndex] = paragraph.slice(0, entered.offset) + marker + paragraph.slice(entered.offset)
+    await page.keyboard.insertText(marker)
+    await frame()
+    assert.deepEqual(await editor.locator('p').allTextContents(), expected, '键盘输入未落在之前看到的正文位置')
+    const typing = await position()
+    assert(typing.caretVisible && typing.visible.includes(anchorIndex), `输入后丢失中段位置：${JSON.stringify(typing)}`)
+    const editing = await paperGeometry()
+    assert(await titleField.evaluate((el) => Boolean(el.closest('.preview-canvas'))), '编辑标题应在画布内')
+    assert.equal(await titleField.inputValue(), title)
+    assert.equal(await heading.count(), 0, '编辑标题不应与只读 h2 重叠')
+    await shot(`edit-in-place-${width}-${entry}`)
+
+    if (width < 900) assert(await inViewport(finish), '窄屏长稿中段须能直接完成编辑')
+    await activate(finish)
+    await heading.waitFor()
+    await frame()
+    const finished = await position()
+    assert(finished.visible.includes(anchorIndex) && !finished.visible.includes(0) &&
+      Math.abs(finished.anchorTop - typing.anchorTop) <= typing.anchorHeight,
+      `完成编辑后未保留正文阅读位置：${JSON.stringify({ typing, finished })}`)
+    assert.equal(await titleField.count(), 0)
+    assert.deepEqual(await article.locator('p').allTextContents(), expected, '完成编辑后未保留正文修改')
+    assertSamePaper(reading, editing)
+    if (width >= 900) near(reading.frameWidth, DEFAULT_PAPER_WIDTH, `${width}px 宽屏画布上限`)
+    else assert(await noOverflow(), '窄屏固定编辑按钮不得造成页面横向溢出')
+    await expectSource(draft)
+    evidence[`editInPlace${width}`] = { entry, reading, editing, before, entered, typing, finished }
+  })
+
   for (const mode of ['split', 'focus']) await scenario(`first-letter-${mode}`, async () => {
     await page.setViewportSize({ width: 1440, height: 722 })
     const draft = '# 首字回归\n\n' + Array.from({ length: 36 }, (_, i) => `第 ${i + 1} 段：测试第一次输入时的光标。`).join('\n\n')
@@ -646,6 +780,7 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
   await scenario('editor-entry-narrow', async () => {
     await page.setViewportSize({ width: 390, height: 640 })
     await render('# 窄屏编辑\n\n' + '这是可输入的成稿段落。\n\n'.repeat(30))
+    const reading = await paperGeometry()
     await openEditor.press('Enter')
     await frame()
     const actual = await editor.evaluate((el) => {
@@ -659,6 +794,10 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
     assert(actual.focused && actual.collapsed && actual.top >= 0 && actual.bottom <= actual.height && actual.clear, `窄屏初始光标不可见：${JSON.stringify(actual)}`)
     await page.keyboard.insertText('新')
     assert.match(await editor.textContent(), /新/u)
+    const editing = await paperGeometry()
+    assertSamePaper(reading, editing)
+    assert(await noOverflow(), '390px 普通编辑造成页面横向溢出')
+    evidence.narrowEditorPaper = { reading, editing }
   })
 
   await scenario('article-first-screen', async () => {
@@ -777,11 +916,12 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
     assert.equal(await compatibility.count(), 0, '完成编辑后不应恢复无警告的清单')
     evidence.editorSpace = { split, focus, mobile }
     console.log('editor-space geometry:', evidence.editorSpace)
-    near(split.paperWidth, SPLIT_PAPER_WIDTH, '分栏正文不应横铺整栏')
-    assert(split.gutterDifference <= 1 && split.visibleHeight >= 480, `分栏画布没有居中或损失了可见高度：${JSON.stringify(split)}`)
+    near(split.paperWidth, DEFAULT_PAPER_WIDTH, '分栏正文不应横铺整栏')
+    // The in-canvas title takes some of the first screen; still reserve most of it for the body.
+    assert(split.gutterDifference <= 1 && split.visibleHeight >= 420, `分栏画布没有居中或损失了可见高度：${JSON.stringify(split)}`)
     assert(sourceHeight >= 320, 'Markdown 原稿框高度不足')
-    near(focus.paperWidth, DEFAULT_FOCUS_WIDTH, '专注画布默认阅读宽度')
-    assert(focus.gutterDifference <= 1 && focus.visibleHeight >= 575, `专注画布没有居中或损失了可见高度：${JSON.stringify(focus)}`)
+    near(focus.paperWidth, DEFAULT_PAPER_WIDTH, '专注画布默认阅读宽度')
+    assert(focus.gutterDifference <= 1 && focus.visibleHeight >= 500, `专注画布没有居中或损失了可见高度：${JSON.stringify(focus)}`)
     assert(mobile.visibleHeight >= 500, `窄屏专注正文不足：${JSON.stringify(mobile)}`)
   })
 
@@ -806,7 +946,7 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
     await openFocus.click()
     await scroll.evaluate((el) => { el.scrollTop = 0 })
     const defaults = await canvasDimensions()
-    near(defaults.width, DEFAULT_FOCUS_WIDTH, '桌面默认画布宽度')
+    near(defaults.width, DEFAULT_PAPER_WIDTH, '桌面默认画布宽度')
     await shot('focus-canvas-default-1440')
     const original = await copyCurrentBody()
     await view.press('Enter')
@@ -824,7 +964,7 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
     await page.mouse.move(track.x + track.width * 0.38, track.y + track.height / 2, { steps: 6 })
     await page.mouse.up()
     const selectedWidth = Number(await width.inputValue())
-    assert(selectedWidth > 320 && selectedWidth < DEFAULT_FOCUS_WIDTH, '拖动滑块没有缩窄画布')
+    assert(selectedWidth > 320 && selectedWidth < DEFAULT_PAPER_WIDTH, '拖动滑块没有缩窄画布')
     near((await canvasDimensions()).width, selectedWidth, '拖动后实际宽度')
     await height.press('Home')
     assert((await canvasDimensions()).height < defaults.height * 0.65, '高度滑块没有减少滚动区占用')
@@ -849,7 +989,7 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
     assert.equal(await height.inputValue(), '50')
     await reset.click()
     assert.equal(await height.inputValue(), '100')
-    near((await canvasDimensions()).width, DEFAULT_FOCUS_WIDTH, '恢复默认应回到舒适阅读宽度')
+    near((await canvasDimensions()).width, DEFAULT_PAPER_WIDTH, '恢复默认应回到舒适阅读宽度')
     assert.equal((await canvasDimensions()).zoom, 1)
     await shot('focus-canvas-controls-1024')
     await page.setViewportSize({ width: 390, height: 640 })
@@ -880,11 +1020,20 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
     await preflight.waitFor({ state: 'hidden' })
     assert(await exitFocus.isVisible(), 'Esc 应先关闭预检，而不是退出专注编辑')
 
+    await page.evaluate((key) => localStorage.setItem(key, '800,50,75'), prefsKey)
+    await page.reload()
+    await page.setViewportSize({ width: 1440, height: 722 })
+    await openFocus.click()
+    const saved = await canvasDimensions()
+    near(saved.width, 800, '改用新默认宽度不应覆盖已保存的旧版手动设置')
+    assert(saved.height < defaults.height * 0.65, '旧版手动高度设置未保留')
+    assert.equal(saved.zoom, 0.75)
+
     await page.evaluate((key) => localStorage.setItem(key, '9999,50,75'), prefsKey)
     await page.reload()
     await page.setViewportSize({ width: 1440, height: 722 })
     await openFocus.click()
-    near((await canvasDimensions()).width, DEFAULT_FOCUS_WIDTH, '非法本地尺寸应回退到默认值')
+    near((await canvasDimensions()).width, DEFAULT_PAPER_WIDTH, '非法本地尺寸应回退到默认值')
     assert.equal((await canvasDimensions()).zoom, 1)
     await page.evaluate((key) => localStorage.removeItem(key), prefsKey)
   })

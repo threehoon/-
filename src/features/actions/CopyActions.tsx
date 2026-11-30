@@ -123,6 +123,13 @@ export function CopyActions({
           >
             <span>复制标题</span>
           </button>
+          {focused ? null : editAction}
+          <p className="copy-status visually-hidden" role="status" aria-live="polite">
+            {copied?.message ?? ''}
+          </p>
+        </div>
+        <div className="action-bar__utilities">
+          {focusAction}
           <a
             hidden={focused}
             className="btn btn--ghost"
@@ -136,13 +143,6 @@ export function CopyActions({
             {platform.id === 'sohu' ? '打开创作中心' : '打开平台'}
             <Icon name="external" />
           </a>
-          <p className="copy-status visually-hidden" role="status" aria-live="polite">
-            {copied?.message ?? ''}
-          </p>
-        </div>
-        <div className="action-bar__utilities">
-          {focused ? null : editAction}
-          {focusAction}
           {templateAction}
           {linkAction}
           {focused ? null : <PublishLinks />}

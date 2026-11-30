@@ -24,11 +24,11 @@ import { PublishReview } from './PublishReview'
 const NO_WARNINGS: readonly CompatWarning[] = []
 const FOCUS_CANVAS_KEY = 'typeset-studio:focus-canvas'
 const FOCUS_CANVAS_CONTROLS = [
-  { label: '画布宽度', min: 320, max: 1200, step: 20, unit: 'px' },
+  { label: '画布宽度', min: 320, max: 1200, step: 1, unit: 'px' },
   { label: '画布高度', min: 50, max: 100, step: 5, unit: '%' },
   { label: '正文显示比例', min: 75, max: 125, step: 5, unit: '%' },
 ] as const
-const DEFAULT_FOCUS_CANVAS = [800, 100, 100] as const
+const DEFAULT_FOCUS_CANVAS = [677, 100, 100] as const
 
 type FocusCanvasSize = readonly [width: number, height: number, zoom: number]
 
@@ -225,19 +225,6 @@ export function PreviewPanel({
             aria-label={`${platform.name}成稿预览画布，可滚动`}
           >
             <div className="preview__mast" data-editing={isEditing}>
-              {editing && onTitleEdit ? (
-                <div className="field article-title-field">
-                  <label className="field__label" htmlFor="platform-article-title">当前平台标题</label>
-                  <input
-                    className="field__input"
-                    id="platform-article-title"
-                    type="text"
-                    value={titleInput}
-                    onChange={(event) => onTitleEdit(event.currentTarget.value)}
-                    placeholder="填写当前平台的标题（可留空）"
-                  />
-                </div>
-              ) : null}
               {publishReview !== undefined ? (
                 <PublishReview
                   key={`${platform.id}:${generation}`}
@@ -336,7 +323,19 @@ export function PreviewPanel({
                   locatorHost={aiLocatorHost}
                   warnings={canCheck ? compatibilityWarnings : NO_WARNINGS}
                 />
-                {(editing && onTitleEdit) || document.title === null ? null : (
+                {editing && onTitleEdit ? (
+                  <div className="article-title-field">
+                    <label className="field__label" htmlFor="platform-article-title">当前平台标题</label>
+                    <input
+                      className="field__input"
+                      id="platform-article-title"
+                      type="text"
+                      value={titleInput}
+                      onChange={(event) => onTitleEdit(event.currentTarget.value)}
+                      placeholder="填写当前平台的标题（可留空）"
+                    />
+                  </div>
+                ) : document.title === null ? null : (
                   <h2 className="article-title" style={{ fontFamily: DEFAULT_ARTICLE_FONT }}>{document.title}</h2>
                 )}
                 {article}

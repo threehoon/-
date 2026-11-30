@@ -305,7 +305,7 @@ code {
 
 .workspace {
   --default-source-share: 35%;
-  --editor-canvas-width: 760px;
+  --editor-canvas-width: var(--wechat-canvas-width);
   display: grid;
   grid-template-columns:
     clamp(var(--source-min-width), var(--source-share, var(--default-source-share)), calc(100% - var(--preview-min-width)))
@@ -1543,13 +1543,12 @@ code {
   min-height: 0;
   padding: var(--space-5);
   overflow: auto;
+  overflow-anchor: none;
 }
 
 .preview__scroll:has(.preview-canvas[data-editing='true']) {
   gap: var(--space-1);
-  padding: var(--space-1) var(--space-3) var(--space-2);
   min-height: 200px;
-  overflow-anchor: none;
 }
 
 .draft-backup-popover,
@@ -1616,25 +1615,7 @@ code {
 .draft-library-popover__status:empty { display: none; }
 .draft-library-popover__status[data-failed='true'] { color: var(--warn); }
 
-.preview__mast[data-editing='false'] { display: contents; }
-
-.preview__mast[data-editing='true'] {
-  display: flex;
-  flex: none;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-1) var(--space-2);
-  width: 100%;
-  /* The title and preflight share a wider row than the reading canvas. */
-  max-width: max(1040px, var(--editor-canvas-width));
-  min-width: 0;
-}
-
-.preview__mast[data-editing='true'] > .publish-review {
-  flex: 0 1 auto;
-  width: auto;
-  max-width: 100%;
-}
+.preview__mast { display: contents; }
 
 .publish-review {
   flex: none;
@@ -1659,7 +1640,7 @@ code {
 }
 
 /* 有预检条时它自己顶住滚动区上沿，正文不会从上面露出来。 */
-.preview__scroll:has(> .preview__mast[data-editing='false'] > .publish-review) {
+.preview__scroll:has(> .preview__mast > .publish-review) {
   padding-top: 0;
 }
 
@@ -1726,7 +1707,6 @@ code {
     flex-wrap: wrap;
   }
 
-  .preview__mast[data-editing='true'] > .publish-review { flex: 1 1 100%; }
   .publish-review__header:has(.publish-review__draft) .publish-review__draft { margin-inline-start: auto; }
 }
 
@@ -1925,16 +1905,9 @@ code {
   overflow-y: auto;
 }
 
-.preview-canvas[data-editing='true'] {
-  width: 100%;
-  min-width: 0;
-  max-width: var(--editor-canvas-width);
-  padding: clamp(var(--space-3), 2vw, var(--space-6));
-  padding-block-start: var(--space-2);
-}
-
 .workspace[data-focus='true'] .preview-canvas[data-editing='true'] {
-  padding: var(--space-2) var(--space-4) var(--space-4);
+  width: 100%;
+  max-width: var(--editor-canvas-width);
 }
 
 .workspace[data-focus='true'] .preview-canvas[data-editing='true'] > .article {
@@ -2287,22 +2260,24 @@ code {
 
 .article-title-field {
   display: grid;
-  flex: 1 1 260px;
-  grid-template-columns: auto minmax(0, 1fr);
-  align-items: center;
-  gap: var(--space-2);
+  gap: var(--space-1);
   min-width: 0;
+  margin-bottom: var(--space-3);
 }
 
-.article-title-field > input { min-width: 0; }
+.article-title-field > input {
+  min-width: 0;
+  font-size: var(--text-base);
+  font-weight: 600;
+}
 
 @media (pointer: fine) {
   .article-title-field > input { height: var(--space-8); }
   .preview__mast[data-editing='true'] .publish-review__header { padding-block: 0; }
 }
 
-/* The editing canvas can expand without changing the exported reading measure. */
-.preview-canvas[data-article-template='classic'][data-editing='true'] .article > section {
+/* A manually widened focus canvas changes only the editing view, not copied HTML. */
+.workspace[data-focus='true'] .preview-canvas[data-article-template='classic'][data-editing='true'] .article > section {
   max-width: none !important;
 }
 
@@ -2781,7 +2756,7 @@ code {
     align-items: center;
   }
 
-  /* 叠栏时正文随页面滚动；只固定可用的复制栏，编辑工具仍留在原位。 */
+  /* 叠栏时正文随页面滚动；复制和编辑开关吸顶，格式工具仍留在原位。 */
   .workspace[data-focus='false'] .panel--preview:has(.action-bar[data-copy-ready='true'], .ai-locator) {
     overflow: visible;
   }
