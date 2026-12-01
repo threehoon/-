@@ -66,6 +66,7 @@ try {
   const oldUrl = await a.article.getByAltText('原稿配图').getAttribute('src')
   await a.page.locator('.wechat-templates > button').click()
   await a.button('暖纸手记').click()
+  await a.page.getByRole('button', { name: /^应用到/u }).click()
   await a.button('编辑正文').click()
   await a.title.fill('公众号手稿版')
   await a.article.locator('p').first().click()

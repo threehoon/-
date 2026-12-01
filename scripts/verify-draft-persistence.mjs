@@ -102,6 +102,7 @@ try {
 
   await ui.page.locator('.wechat-templates > button').click()
   await ui.page.getByRole('button', { name: '暖纸手记', exact: true }).click()
+  await ui.page.getByRole('button', { name: /^应用到/u }).click()
   await ui.button('专注编辑').focus()
   await ui.page.keyboard.press('Enter')
   await ui.title.fill('公众号独立标题')

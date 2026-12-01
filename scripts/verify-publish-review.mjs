@@ -124,6 +124,18 @@ try {
     await typeset('# 社区阅读活动\n\n欢迎带一本喜欢的书。')
     await tabs.nth(4).click()
     assert.equal(await status.textContent(), '本地未发现疑似风险')
+    await toggleSummary(true)
+    // 结论块要能自证：说清查了几项、结论是什么，并列出通过项。
+    const verdict = review.locator('.publish-review__verdict')
+    assert.equal(await verdict.count(), 1)
+    const verdictText = await verdict.innerText()
+    const checked = /已按当前标题和正文检查 (\d+) 项平台规则 · 0 项规则命中/u.exec(verdictText)
+    assert(checked && Number(checked[1]) > 0, `结论块必须显示检查规则数与结论，实际：${verdictText}`)
+    assert.equal(await verdict.locator('.publish-review__passed li').count(), Number(checked[1]),
+      '通过项数量必须与检查规则数一致')
+    assert.equal((await verdict.locator('.publish-review__passed-label').innerText()).trim(), '已检查、未命中的规则：')
+    assert(await review.locator('.publish-review__group[aria-label="发布前人工核对"]').isVisible(),
+      '人工核对清单必须直接可见，不再藏在规则来源里')
     await toggleSummary(false)
     assert.equal(await body.isHidden(), true)
     await toggleSummary(true)

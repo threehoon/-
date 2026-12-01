@@ -5,6 +5,10 @@ import { reasonOf } from '@/app/text'
 import { Icon } from '@/components/Icon'
 import { inspectUrl } from '@/core/security/policy'
 import { EditorToolbar, type EditorCommand } from '@/features/editor/EditorToolbar'
+import {
+  commitPlainContinuation, continuationAtCaret, finishHighlightAtBreak, highlightEndingAtCaret, isContinuationAtCaret,
+  type HighlightEnd, type PlainContinuation,
+} from '@/features/editor/highlight-break'
 import { activeTypography, applyFontSize, runNativeTextStyle, type ActiveTypography } from '@/features/editor/typography'
 import { ArticleHistory, bookmarkArticle, restoreArticleBookmark, type HistoryAction } from './article-history'
 import { clipboardImage, LOCAL_IMAGE_ACCEPT, readLocalImage } from './local-image'
@@ -232,6 +236,8 @@ export function EditableArticle({ document, template, onEdit, onImageError, hasP
   const [history] = useState(() => new ArticleHistory())
   const [historyAvailability, setHistoryAvailability] = useState({ undo: false, redo: false })
   const beforeSelection = useRef<ReturnType<typeof bookmarkArticle>>(null)
+  const beforeBreak = useRef<HighlightEnd | null>(null)
+  const plainContinuation = useRef<PlainContinuation | null>(null)
   const [typography, setTypography] = useState<ActiveTypography>({ fontId: '', size: '' })
   const pickerRange = useRef<Range | null>(null)
   const layoutPosition = useRef<LayoutPosition | null>(null)
@@ -263,6 +269,8 @@ export function EditableArticle({ document, template, onEdit, onImageError, hasP
     typographySelection.current = null
     pickerRange.current = null
     beforeSelection.current = null
+    beforeBreak.current = null
+    plainContinuation.current = null
     history.clear()
     setHistoryAvailability({ undo: false, redo: false })
     lastHtml.current = article.innerHTML
@@ -314,13 +322,24 @@ export function EditableArticle({ document, template, onEdit, onImageError, hasP
     setTypography((previous) => previous.fontId === next.fontId && previous.size === next.size ? previous : next)
   }, [])
 
+  function bookmark(article: HTMLElement) {
+    const next = plainContinuation.current
+    if (next) plainContinuation.current = isContinuationAtCaret(article, next) ? continuationAtCaret(article) : null
+    return bookmarkArticle(article, plainContinuation.current !== null)
+  }
+
+  function commitContinuation(article: HTMLElement) {
+    const next = plainContinuation.current
+    if (next) commitPlainContinuation(article, next)
+  }
+
   function update(article: HTMLElement, kind = '', record = true) {
     if (!onEdit || composing.current) return
     const selection = beforeSelection.current
     beforeSelection.current = null
     const nextHtml = article.innerHTML
     if (nextHtml === lastHtml.current) return
-    if (record) history.record({ html: lastHtml.current, selection }, bookmarkArticle(article), kind)
+    if (record) history.record({ html: lastHtml.current, selection }, bookmark(article), kind)
     lastHtml.current = nextHtml
     onEdit(nextHtml, editedArticleText(article))
     const undo = history.available('undo')
@@ -331,14 +350,16 @@ export function EditableArticle({ document, template, onEdit, onImageError, hasP
   function restoreHistory(action: HistoryAction, nativeAlreadyRan = false) {
     const article = canvas.current
     if (!article || !editing) return
-    const selection = nativeAlreadyRan ? beforeSelection.current : bookmarkArticle(article)
+    const selection = nativeAlreadyRan ? beforeSelection.current : bookmark(article)
     const next = composing.current || readingImage.current || link
       ? undefined
       : history.restore(action, { html: lastHtml.current, selection })
     if (!next && !nativeAlreadyRan) return
     // Reconcile a non-cancelable native history input before publishing the edit.
     article.innerHTML = next?.html ?? lastHtml.current
-    if (!restoreArticleBookmark(article, next ? next.selection : selection)) restoreRange(article, null)
+    const target = next ? next.selection : selection
+    if (!restoreArticleBookmark(article, target)) restoreRange(article, null)
+    plainContinuation.current = target?.plainContinuation ? continuationAtCaret(article) : null
     caret.current = rangeIn(article)
     typographySelection.current = caret.current
     setError(null)
@@ -350,8 +371,10 @@ export function EditableArticle({ document, template, onEdit, onImageError, hasP
     const article = canvas.current
     if (!editing || !article) return
     const beforeInput = (event: InputEvent) => {
-      if (commanding.current || composing.current) return
-      beforeSelection.current = bookmarkArticle(article)
+      if (commanding.current || composing.current || event.isComposing) return
+      beforeSelection.current = bookmark(article)
+      beforeBreak.current = event.inputType === 'insertParagraph' || event.inputType === 'insertLineBreak'
+        ? highlightEndingAtCaret(article) : null
       const action = event.inputType === 'historyUndo' ? 'undo' : event.inputType === 'historyRedo' ? 'redo' : null
       if (action && event.cancelable) {
         event.preventDefault()
@@ -371,7 +394,7 @@ export function EditableArticle({ document, template, onEdit, onImageError, hasP
   function commitEdit(article: HTMLElement, operation: () => boolean): boolean {
     if (composing.current) return false
     // execCommand may fire input before returning; commit here exactly once.
-    beforeSelection.current = bookmarkArticle(article)
+    beforeSelection.current = bookmark(article)
     commanding.current = true
     let applied: boolean
     try {
@@ -386,7 +409,11 @@ export function EditableArticle({ document, template, onEdit, onImageError, hasP
   }
 
   function runEdit(article: HTMLElement, command: string, value?: string): boolean {
-    return commitEdit(article, () => article.ownerDocument.execCommand(command, false, value))
+    return commitEdit(article, () => {
+      const applied = article.ownerDocument.execCommand(command, false, value)
+      if (applied && command === 'insertText') commitContinuation(article)
+      return applied
+    })
   }
 
   function formatTypography(change: { family: string } | { size: number }): boolean {
@@ -722,14 +749,17 @@ export function EditableArticle({ document, template, onEdit, onImageError, hasP
         restoreHistory(key === 'y' || event.shiftKey ? 'redo' : 'undo')
       } : undefined}
       onCompositionStart={editing ? (event) => {
-        beforeSelection.current = bookmarkArticle(event.currentTarget)
+        beforeSelection.current = bookmark(event.currentTarget)
         composing.current = true
         setIsComposing(true)
       } : undefined}
       onCompositionEnd={(event) => {
         composing.current = false
         setIsComposing(false)
-        if (editing) update(event.currentTarget)
+        if (editing) {
+          commitContinuation(event.currentTarget)
+          update(event.currentTarget)
+        }
         endComposition.current?.()
         endComposition.current = null
       }}
@@ -741,6 +771,14 @@ export function EditableArticle({ document, template, onEdit, onImageError, hasP
             restoreHistory(kind === 'historyUndo' ? 'undo' : 'redo', true)
             return
           }
+          if (!composing.current && (kind === 'insertParagraph' || kind === 'insertLineBreak')) {
+            plainContinuation.current = finishHighlightAtBreak(
+              article, kind === 'insertLineBreak', beforeBreak.current, beforeSelection.current?.plainContinuation === true,
+            )
+          } else if (!composing.current && kind === 'insertText') {
+            commitContinuation(article)
+          }
+          beforeBreak.current = null
           update(article, kind)
           refreshTypography(article, rangeIn(article))
         }

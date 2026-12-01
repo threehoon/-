@@ -14,10 +14,11 @@ const KIND_LABEL: Record<CopyKind, string> = {
 export interface ManualCopyFallbackProps {
   readonly manualCopy: ManualCopy
   readonly onDismiss: () => void
+  readonly onRevealAppliedBody?: () => void
 }
 
 /** 复制失败时的兜底：把要粘贴的内容原样交回用户，不假装已经复制。 */
-export function ManualCopyFallback({ manualCopy, onDismiss }: ManualCopyFallbackProps) {
+export function ManualCopyFallback({ manualCopy, onDismiss, onRevealAppliedBody }: ManualCopyFallbackProps) {
   const hasText = manualCopy.text.trim() !== ''
   return (
     <div className="manual-copy" role="group" aria-labelledby="manual-copy-title">
@@ -29,7 +30,9 @@ export function ManualCopyFallback({ manualCopy, onDismiss }: ManualCopyFallback
         {hasText
           ? '点下方文本框自动全选，按 Ctrl / ⌘ + C 复制。这里仅提供纯文本；如果有图片，请在平台编辑器内手动上传补插。'
           : '当前没有可手动复制的纯文本。请允许剪贴板访问后重试，或在平台编辑器中补插非文本内容。'}
-        {manualCopy.kind === 'body' ? ' 想保留格式，可在下方成稿预览里选中正文，按 Ctrl / ⌘ + C，再到平台编辑器正常粘贴。' : null}
+        {manualCopy.kind === 'body' ? onRevealAppliedBody
+          ? ' 想保留格式，请先退出试排，再从已应用成稿手动复制。'
+          : ' 想保留格式，可在下方成稿预览里选中正文，按 Ctrl / ⌘ + C，再到平台编辑器正常粘贴。' : null}
       </p>
       {hasText ? <textarea
         className="manual-copy__textarea"
@@ -41,9 +44,14 @@ export function ManualCopyFallback({ manualCopy, onDismiss }: ManualCopyFallback
           event.currentTarget.select()
         }}
       /> : null}
-      <button className="btn btn--secondary manual-copy__dismiss" type="button" onClick={onDismiss}>
-        关闭手动复制
-      </button>
+      <div className="manual-copy__actions">
+        {manualCopy.kind === 'body' && onRevealAppliedBody ? (
+          <button className="btn btn--secondary" type="button" onClick={onRevealAppliedBody}>退出试排，查看已应用成稿</button>
+        ) : null}
+        <button className="btn btn--secondary manual-copy__dismiss" type="button" onClick={onDismiss}>
+          关闭手动复制
+        </button>
+      </div>
     </div>
   )
 }
@@ -66,6 +74,7 @@ export interface CopyActionsProps {
   readonly focused?: boolean
   readonly draftStatus?: ReactNode
   readonly onDismissManual: () => void
+  readonly onRevealAppliedBody?: () => void
 }
 
 export function CopyActions({
@@ -84,6 +93,7 @@ export function CopyActions({
   focused = false,
   draftStatus,
   onDismissManual,
+  onRevealAppliedBody,
 }: CopyActionsProps) {
   const reason = copyBlockReason ?? titleBlockReason
   const separateTitleReason = copyBlockReason !== null && titleBlockReason !== null && copyBlockReason !== titleBlockReason
@@ -163,7 +173,7 @@ export function CopyActions({
       ) : null}
 
       {manualCopy === null ? null : (
-        <ManualCopyFallback manualCopy={manualCopy} onDismiss={onDismissManual} />
+        <ManualCopyFallback manualCopy={manualCopy} onDismiss={onDismissManual} onRevealAppliedBody={onRevealAppliedBody} />
       )}
     </div>
   )

@@ -97,6 +97,9 @@ export function PublishReview({ platform, status, result, failed, proofingAction
     return null
   })()
   const policySummary = activeScan ? scanStatus(activeScan, failed) : reviewStatus(result, status, failed)
+  const reviewed = blockReason === null && (activeScan ?? result)?.status === 'reviewed'
+  const matchedRules = new Set(findings.map(({ rule }) => rule))
+  const passedRules = policy.rules.filter((rule) => !matchedRules.has(rule))
   const checkItems = [
     blockers.length ? `${blockers.length} 项需处理` : '',
     findings.length ? `${findings.length} 项疑似风险` : '',
@@ -189,19 +192,36 @@ export function PublishReview({ platform, status, result, failed, proofingAction
       )}
       <p className="visually-hidden" role="status">{feedbackFor?.tone === 'muted' ? feedbackFor.text : null}</p>
       <InspectionPopover id="publish-review-details" heading="发布前总览详情" panelRef={details}>
+        <div className="publish-review__verdict" data-tone={needsAttention ? 'warn' : 'quiet'}>
+          <p className="publish-review__verdict-title">
+            <strong>{platform.name}</strong>
+            {reviewed && activeScan ? (
+              <span className="publish-review__check" role="status">已按当前正文检测 · {formatClock(activeScan.at)}</span>
+            ) : null}
+          </p>
+          {reviewed ? (
+            <>
+              <p className="publish-review__verdict-line">
+                {failed ? '重排失败 · 已按上次成稿检查' : '已按当前标题和正文检查'} {policy.rules.length} 项平台规则 · <strong>{matchedRules.size} 项规则命中</strong>
+                {findings.length > 0 ? `（${findings.length} 处疑似风险）` : null}
+              </p>
+              {passedRules.length > 0 ? (
+                <>
+                  <p className="publish-review__passed-label">已检查、未命中的规则：</p>
+                  <ul className="publish-review__passed" aria-label="已检查且未命中的规则">
+                    {passedRules.map((rule) => <li key={rule}>{PUBLISH_RULES[rule].title}</li>)}
+                  </ul>
+                </>
+              ) : null}
+            </>
+          ) : <p className="publish-review__verdict-line">{policySummary}</p>}
+        </div>
         {blockers.length ? (
           <section className="publish-review__group" aria-label="必须处理">
             <h3>必须处理</h3>
             <CompatibilityList warnings={blockers} onLocate={onLocateCompatibility} onLocated={closeDetails} />
           </section>
         ) : null}
-        <p className="publish-review__note">
-          平台规则：{policySummary}。检查在本机运行；没有命中不等于平台审核通过，文字校对仍可在「校对工具」中单独运行。
-          {findings.length > 0 ? '每个文字块的同类提示只列首处。' : null}
-        </p>
-        {activeScan === null ? null : (
-          <p className="publish-review__check" role="status">已按当前正文检测 · {formatClock(activeScan.at)}</p>
-        )}
         {previousTarget ? (
           <div className="publish-review__check">
             <span>上一次定位的提示已变化；以当前检测结果为准。</span>{' '}
@@ -250,6 +270,16 @@ export function PublishReview({ platform, status, result, failed, proofingAction
             <CompatibilityList warnings={notes} onLocate={onLocateCompatibility} onLocated={closeDetails} />
           </section>
         ) : null}
+        <section className="publish-review__group" aria-label="发布前人工核对">
+          <h3>发布前人工核对</h3>
+          <ul className="publish-review__manual">
+            {policy.manualChecks.map((check) => <li key={check}>{check}</li>)}
+          </ul>
+        </section>
+        <p className="publish-review__note">
+          「一键检测」在本机重查平台规则；没有命中不等于平台审核通过。「校对工具」单独检查错别字、标点等文字问题。
+          {findings.length > 0 ? '每个文字块的同类提示只列首处。' : null}
+        </p>
         <details className="publish-review__sources">
           <summary>{platform.name}发布规则与来源</summary>
           <ul className="publish-review__source-list">
@@ -262,10 +292,6 @@ export function PublishReview({ platform, status, result, failed, proofingAction
             ))}
           </ul>
           <p><strong>本地检查：</strong>{policy.rules.map((id) => PUBLISH_RULES[id].title).join('、')}。</p>
-          <p><strong>发布前人工核对：</strong></p>
-          <ul className="publish-review__manual">
-            {policy.manualChecks.map((check) => <li key={check}>{check}</li>)}
-          </ul>
           <p className="publish-review__note">规则资料查阅于 <time dateTime={PUBLISH_POLICY_CHECKED_ON}>{PUBLISH_POLICY_CHECKED_ON}</time>，以平台当前公告和审核为准。</p>
         </details>
       </InspectionPopover>

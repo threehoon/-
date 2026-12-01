@@ -1,4 +1,4 @@
-import { useId, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { useId, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from 'react'
 import { Icon } from '@/components/Icon'
 import { parseDocument } from '@/core/markdown/parse'
 import { stripArticleSourceMarkers } from '@/core/render/source-markers'
@@ -13,11 +13,13 @@ type TemplateFilterId = 'all' | WechatTemplateCategoryId
 interface WechatTemplatePickerProps {
   readonly platform: PlatformDefinition
   readonly selected: WechatTemplateId
+  readonly trying?: WechatTemplateId
+  readonly triggerRef?: RefObject<HTMLButtonElement | null>
   readonly blocked: string | null
   readonly onSelect: (template: WechatTemplateId) => string | null
 }
 
-export function WechatTemplatePicker({ platform, selected, blocked, onSelect }: WechatTemplatePickerProps) {
+export function WechatTemplatePicker({ platform, selected, trying, triggerRef, blocked, onSelect }: WechatTemplatePickerProps) {
   const templates = useMemo(() => WECHAT_TEMPLATES.map(({ id, category, name, description }) => {
     const outcome = platform.render(sample, { titleOverride: null, template: id, assets: { resolve: () => ({ kind: 'missing' }) } })
     return {
@@ -41,7 +43,8 @@ export function WechatTemplatePicker({ platform, selected, blocked, onSelect }: 
 
   const id = useId()
   const popover = useRef<HTMLElement>(null)
-  const trigger = useRef<HTMLButtonElement>(null)
+  const localTrigger = useRef<HTMLButtonElement>(null)
+  const trigger = triggerRef ?? localTrigger
   const filterButtons = useRef<Array<HTMLButtonElement | null>>([])
   const [activeCategory, setActiveCategory] = useState<TemplateFilterId>('all')
   const [error, setError] = useState<string | null>(null)
@@ -50,7 +53,7 @@ export function WechatTemplatePicker({ platform, selected, blocked, onSelect }: 
     ? grouped
     : grouped.filter((group) => group.id === activeCategory)
 
-  function apply(template: WechatTemplateId) {
+  function tryLayout(template: WechatTemplateId) {
     if (blocked) return
     const reason = onSelect(template)
     setError(reason)
@@ -82,16 +85,16 @@ export function WechatTemplatePicker({ platform, selected, blocked, onSelect }: 
         popoverTarget={id}
         onClick={() => setError(null)}
       >
-        <span>模板<span className="wechat-templates__current"> · {active?.name}</span></span>
+        <span>试排版<span className="wechat-templates__current"> · {active?.name}</span></span>
         <Icon name="chevron" size={14} />
       </button>
       <section id={id} ref={popover} className="wechat-templates__popover" popover="auto" aria-labelledby={`${id}-title`}>
         <header className="wechat-templates__header">
           <div className="wechat-templates__heading-row">
-            <h2 id={`${id}-title`}>排版模板</h2>
+            <h2 id={`${id}-title`}>用当前稿试排</h2>
             <span className="wechat-templates__summary">共 {templates.length} 套 · {grouped.length} 类</span>
           </div>
-          <p>同一篇示例对比版式。选中后，只更新当前平台的成稿与富文本复制。</p>
+          <p>选一个模板，直接看这篇稿的效果。确认应用前，成稿和复制内容不变。</p>
         </header>
         <div className="wechat-templates__filters" role="group" aria-label="模板分类筛选">
           {filters.map((filter, index) => (
@@ -135,10 +138,11 @@ export function WechatTemplatePicker({ platform, selected, blocked, onSelect }: 
                       aria-label={name}
                       aria-describedby={`${id}-${template}`}
                       disabled={blocked !== null}
-                      onClick={() => apply(template)}
+                      onClick={() => tryLayout(template)}
                     >
                       {name}
                       {template === selected ? <span className="wechat-templates__selected"><Icon name="check" size={14} />当前</span> : null}
+                      {template === trying ? <span className="wechat-templates__selected">试排中</span> : null}
                     </button>
                     <p className="wechat-templates__description" id={`${id}-${template}`}>{description}</p>
                   </div>

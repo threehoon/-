@@ -11,6 +11,26 @@ const SUMMARY_PREFIX = 'summary:'
 const VERSION = 1
 const MAX_INLINE_STATE_COST = 16 * 1024 * 1024
 export const DRAFT_NAME_MAX = 100
+// 摘要里保留的正文片段长度：够按内容找到稿子，又不至于让列表读取变重。
+export const DRAFT_EXCERPT_MAX = 120
+
+/**
+ * 从源稿里取一段纯文字摘录，供草稿箱按正文搜索。
+ * 只做去标记和压缩空白，不追求还原排版；空稿返回空串。
+ */
+export function draftExcerpt(markdown: string, max = DRAFT_EXCERPT_MAX): string {
+  const body = markdown
+    .replace(/^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/u, '')
+    .replace(/```[\s\S]*?```/gu, ' ')
+    .replace(/`[^`\n]*`/gu, ' ')
+    .replace(/!\[[^\]]*\]\([^)]*\)/gu, ' ')
+    .replace(/\[([^\]]*)\]\([^)]*\)/gu, '$1')
+    .replace(/^\s*\|?[\s:|-]{3,}\|?\s*$/gmu, ' ')
+    .replace(/^\s{0,3}(?:#{1,6}|>|[-*+]|\d+[.)])\s+/gmu, '')
+    .replace(/\|/gu, ' ')
+    .replace(/[*_~]+/gu, '')
+  return Array.from(body.replace(/\s+/gu, ' ').trim()).slice(0, max).join('')
+}
 
 // A draft name is optional: without one the list keeps deriving a title from the article.
 export function normalizeDraftName(value: string | null | undefined): string {
@@ -201,11 +221,19 @@ export function restoreDraft(snapshot: DraftSnapshot, initial: StudioState, owne
 export interface DraftSummary {
   readonly id: string
   readonly title: string
+  /** 正文摘录，用于按内容搜索；旧摘要没有该字段时按空串处理。 */
+  readonly excerpt: string
   readonly updatedAt: number | null
   readonly revision: number | null
+  /** 特别保存：列表置顶，删除时多一次确认；浏览器本地工作流元数据。 */
+  readonly pinned: boolean
 }
 
-type StoredSummary = Omit<DraftSummary, 'revision'> & { readonly revision?: number }
+type StoredSummary = Omit<DraftSummary, 'revision' | 'pinned' | 'excerpt'> & {
+  readonly revision?: number
+  readonly pinned?: boolean
+  readonly excerpt?: string
+}
 
 export interface DraftStore {
   readonly activeId: string | null
@@ -216,6 +244,12 @@ export interface DraftStore {
   save(snapshot: DraftSnapshot): Promise<DraftSummary>
   create(snapshot: DraftSnapshot): Promise<DraftSummary>
   rename(draft: DraftSummary, name: string): Promise<DraftSummary>
+  setPinned(draft: DraftSummary, pinned: boolean): Promise<DraftSummary>
+  /** 以这篇草稿为底新建一份副本，并把它设为当前稿。 */
+  duplicate<T>(draft: DraftSummary, prepare: (snapshot: DraftSnapshot) => T): Promise<{
+    readonly state: T
+    readonly summary: DraftSummary
+  }>
   switchTo<T>(id: string, prepare: (snapshot: DraftSnapshot) => T): Promise<T>
   remove<T>(draft: DraftSummary, blank: DraftSnapshot, prepare: (snapshot: DraftSnapshot) => T): Promise<{
     readonly state: T
@@ -264,16 +298,25 @@ const isDraftId = (value: unknown): value is string => text(value) && (value ===
 const summaryKey = (id: string) => `${SUMMARY_PREFIX}${id}`
 const newDraftId = () => `draft:${Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, '0')).join('')}`
 
-function summarize(id: string, snapshot: DraftSnapshot, updatedAt: number | null, revision: number): DraftSummary {
+function draftTitle(snapshot: DraftSnapshot): string {
   const markdown = snapshot.state.markdown.replace(/^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/u, '')
   const firstLine = markdown.trimStart().split(/\r?\n/u, 1)[0].replace(/^#{1,6}\s+/u, '').trim()
-  const title = snapshot.name || snapshot.state.report?.title?.trim() || firstLine || '未命名草稿'
-  return { id, title: Array.from(title.slice(0, 240)).slice(0, 100).join(''), updatedAt, revision }
+  return snapshot.name || snapshot.state.report?.title?.trim() || firstLine || '未命名草稿'
+}
+
+function summarize(id: string, snapshot: DraftSnapshot, updatedAt: number | null, revision: number, pinned = false): DraftSummary {
+  const title = draftTitle(snapshot)
+  return {
+    id, title: Array.from(title.slice(0, 240)).slice(0, 100).join(''), excerpt: draftExcerpt(snapshot.state.markdown),
+    updatedAt, revision, pinned,
+  }
 }
 
 function isSummary(value: unknown): value is StoredSummary {
   return record(value) && isDraftId(value.id) && text(value.title) &&
     (value.revision === undefined || number(value.revision)) &&
+    (value.pinned === undefined || typeof value.pinned === 'boolean') &&
+    (value.excerpt === undefined || text(value.excerpt)) &&
     (value.updatedAt === null || (number(value.updatedAt) && Number.isFinite(new Date(value.updatedAt).getTime())))
 }
 
@@ -320,6 +363,8 @@ function collectLibrary(store: IDBObjectStore, done: (library: LibraryRead) => v
       const summaries = entries.map((summary) => ({
         ...summary,
         revision: summary.revision ?? revisionOf(older.get(summary.id)?.result),
+        excerpt: summary.excerpt ?? '',
+        pinned: summary.pinned === true,
       }))
       done({ summaries, legacy: legacy.result as unknown })
     }
@@ -341,9 +386,13 @@ async function readLibrary(db: IDBDatabase) {
     // The original single-draft app can write `current` without touching its summary.
     const legacy = await decodeRecord(library.legacy, KEY).catch(() => null)
     if (legacy?.snapshot) {
-      const summary = summarize(KEY, legacy.snapshot, null, legacy.revision)
-      entries.push(legacySummary?.revision === 0 && legacySummary.title === summary.title
-        ? { ...summary, updatedAt: legacySummary.updatedAt } : summary)
+      const summary = summarize(KEY, legacy.snapshot, null, legacy.revision, legacySummary?.pinned === true)
+      entries.push({
+        ...summary,
+        // An existing summary without an excerpt stays unindexed until the draft is saved.
+        excerpt: legacySummary?.excerpt === '' ? '' : summary.excerpt,
+        updatedAt: legacySummary?.revision === 0 && legacySummary.title === summary.title ? legacySummary.updatedAt : null,
+      })
     } else if (legacySummary && library.legacy !== undefined) {
       entries.push({ ...legacySummary, revision: legacyRevision })
     }
@@ -353,9 +402,10 @@ async function readLibrary(db: IDBDatabase) {
 
 function sameLibrary(before: LibraryRead, after: LibraryRead) {
   return revisionOf(before.legacy) === revisionOf(after.legacy) && before.summaries.length === after.summaries.length &&
-    before.summaries.every(({ id, revision, title, updatedAt }, index) => {
+    before.summaries.every(({ id, revision, title, updatedAt, pinned }, index) => {
       const entry = after.summaries[index]
-      return id === entry.id && revision === entry.revision && title === entry.title && updatedAt === entry.updatedAt
+      return id === entry.id && revision === entry.revision && title === entry.title &&
+        updatedAt === entry.updatedAt && pinned === entry.pinned
     })
 }
 
@@ -385,10 +435,11 @@ function updateRecords(db: IDBDatabase, keys: readonly [string, ...string[]], up
 }
 
 // The document, its lightweight list entry and (when needed) the active pointer commit together.
-function writeDraft(db: IDBDatabase, id: string, expected: number, write: (store: IDBObjectStore) => void): Promise<void> {
-  return updateRecords(db, [id], (store, [current]) => {
+function writeDraft(db: IDBDatabase, id: string, expected: number,
+  write: (store: IDBObjectStore, listed: unknown) => void): Promise<void> {
+  return updateRecords(db, [id, summaryKey(id)], (store, [current, listed]) => {
     if (revisionOf(current) !== expected) throw new DraftConflict('Draft changed in another tab')
-    write(store)
+    write(store, listed)
   })
 }
 
@@ -423,8 +474,11 @@ export async function openDraftStore(): Promise<DraftStore> {
         if (!active) throw new Error('No readable draft selected')
         const { id, revision: expected } = active
         const snapshot = largeState(next.state) ? await storeLargeDraft(next) : next
-        const summary = summarize(id, next, Date.now(), expected + 1)
-        await writeDraft(db, id, expected, (store) => {
+        const now = Date.now()
+        let summary = summarize(id, next, now, expected + 1)
+        await writeDraft(db, id, expected, (store, listed) => {
+          // 自动保存不能丢掉另一入口刚设置的特别保存标记。
+          summary = summarize(id, next, now, expected + 1, isSummary(listed) && listed.pinned === true)
           store.put({ revision: expected + 1, snapshot }, id)
           store.put(summary, summaryKey(id))
         })
@@ -455,16 +509,74 @@ export async function openDraftStore(): Promise<DraftStore> {
         const revision = current.revision + 1
         const named = { ...current.snapshot, name }
         const snapshot = largeState(named.state) ? await storeLargeDraft(named) : named
-        const summary = summarize(draft.id, named, draft.updatedAt, revision)
+        let summary: DraftSummary | undefined
         await updateRecords(db, [draft.id, summaryKey(draft.id)], (store, [stored, listed]) => {
           if (revisionOf(stored) !== draft.revision) throw new DraftConflict('Draft changed in another tab')
           const listedHere = isSummary(listed) ? listed.id === draft.id : draft.id === KEY && stored !== undefined
           if (!listedHere) throw new DraftConflict('Draft changed in another tab')
+          // Read the flag in the same transaction so a concurrent pin is never overwritten.
+          summary = summarize(draft.id, named, draft.updatedAt, revision,
+            isSummary(listed) ? listed.pinned === true : draft.pinned)
           store.put({ revision, snapshot }, draft.id)
           store.put(summary, summaryKey(draft.id))
         })
+        if (!summary) throw new DraftConflict('Draft changed in another tab')
         if (active?.id === draft.id) active = { ...active, revision, name }
         return summary
+      },
+      setPinned: async (draft, pinned) => {
+        if (!isDraftId(draft.id)) throw new Error('Invalid draft ID')
+        const key = summaryKey(draft.id)
+        let updated: DraftSummary | undefined
+        await updateRecords(db, [draft.id, key], (store, [stored, listed]) => {
+          // Legacy single-draft rows can be missing their summary; rebuild one instead of failing.
+          const base = isSummary(listed) && listed.id === draft.id ? listed
+            : draft.id === KEY && stored !== undefined
+              ? { id: draft.id, title: draft.title, updatedAt: draft.updatedAt, revision: undefined }
+              : null
+          if (!base) throw new Error('Draft not found')
+          const revision = base.revision ?? (stored === undefined ? null : revisionOf(stored))
+          if (base.revision === undefined && (revision === null || revision !== draft.revision)) {
+            throw new DraftConflict('Draft changed in another tab')
+          }
+          // Give the UI the verified revision without changing the legacy summary format on disk.
+          const next = { ...base, pinned: pinned === true }
+          store.put(next, key)
+          updated = { ...next, revision, excerpt: next.excerpt ?? '' }
+        })
+        if (!updated) throw new Error('Draft not found')
+        return updated
+      },
+      duplicate: async (draft, prepare) => {
+        if (!isDraftId(draft.id)) throw new Error('Invalid draft ID')
+        const expected = active?.id === draft.id ? active.revision : draft.revision
+        const source = await readDraft(db, draft.id)
+        if (!source.snapshot) throw new Error('Draft not found')
+        if (source.revision !== expected) throw new DraftConflict('Source draft changed in another tab')
+        const id = newDraftId()
+        const suffix = ' 副本'
+        const base = normalizeDraftName(draftTitle(source.snapshot)) || '未命名草稿'
+        const name = `${Array.from(base).slice(0, DRAFT_NAME_MAX - suffix.length).join('').trimEnd()}${suffix}`
+        const copy: DraftSnapshot = {
+          version: VERSION,
+          state: { ...source.snapshot.state, sourceLocked: false },
+          images: source.snapshot.images,
+          name,
+        }
+        // 先恢复再落盘：坏快照不能成为下一次打开页面时的当前稿。
+        const prepared = prepare(copy)
+        const snapshot = largeState(copy.state) ? await storeLargeDraft(copy) : copy
+        const summary = summarize(id, copy, Date.now(), 1)
+        await updateRecords(db, [draft.id, id], (store, [storedSource, storedCopy]) => {
+          if (revisionOf(storedSource) !== source.revision || storedCopy !== undefined) {
+            throw new DraftConflict('Source draft changed in another tab')
+          }
+          store.put({ revision: 1, snapshot }, id)
+          store.put(summary, summaryKey(id))
+          store.put(id, ACTIVE_KEY)
+        })
+        active = { id, revision: 1, name }
+        return { state: prepared, summary }
       },
       switchTo: async (id, prepare) => {
         if (!isDraftId(id)) throw new Error('Invalid draft ID')

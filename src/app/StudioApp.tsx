@@ -157,6 +157,27 @@ export function StudioApp({ api }: { readonly api: StudioApi }) {
   }, [articleHtml, failedSources, state.boundAssets])
   const warnings = [...api.warnings, ...previewWarnings]
   const activeTemplate = selectActiveTemplate(state)
+  const templateTrigger = useRef<HTMLButtonElement>(null)
+  const templateTrial = workspaceBusy ? null : api.templateTrial
+  const focusTemplateTrigger = useCallback(() => templateTrigger.current?.focus({ preventScroll: true }), [])
+  const { cancelTemplateTrial } = api
+  const cancelTrialAndRestoreFocus = useCallback(() => {
+    cancelTemplateTrial()
+    focusTemplateTrigger()
+  }, [cancelTemplateTrial, focusTemplateTrigger])
+  useEffect(() => {
+    if (!templateTrial) return
+    // Trial sits below native overlays and a focused open progress disclosure.
+    const cancelOnEscape = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.key !== 'Escape' || event.repeat || event.isComposing || event.keyCode === 229) return
+      if (document.querySelector(':is([popover]:popover-open, dialog[open])')) return
+      if (event.target instanceof Element && event.target.closest('[data-publish-progress-open]')) return
+      event.preventDefault()
+      cancelTrialAndRestoreFocus()
+    }
+    window.addEventListener('keydown', cancelOnEscape, true)
+    return () => window.removeEventListener('keydown', cancelOnEscape, true)
+  }, [templateTrial, cancelTrialAndRestoreFocus])
   const showTemplates = api.document !== null && api.copyBlockReason === null && state.typesetFailure === null
   const templateConflict = selectTemplateEditConflict(state)
 
@@ -234,7 +255,8 @@ export function StudioApp({ api }: { readonly api: StudioApi }) {
         <div className="topbar__actions">
           <DraftLibraryControl disabled={(api.activeDraftId === null && !unreadableDraft) || api.restoringBackup} busy={api.changingDraft || typesetting}
             drafts={api.drafts} activeId={api.activeDraftId} onRefresh={api.refreshDrafts} onCreate={api.newDraft}
-            onSelect={api.selectDraft} onDelete={api.deleteDraft} onRename={api.renameDraft} />
+            onSelect={api.selectDraft} onDelete={api.deleteDraft} onRename={api.renameDraft} onTogglePin={api.toggleDraftPin}
+            onDuplicate={api.duplicateDraft} />
           <DraftBackupControl disabled={loadingDraft || unreadableDraft || api.changingDraft} canExport={state.markdown.trim() !== ''} onExport={api.exportBackup} onRestore={api.importBackup} />
           <button className="btn btn--ghost" type="button" onClick={openAiSettings}>AI 设置</button>
           <button
@@ -296,7 +318,7 @@ export function StudioApp({ api }: { readonly api: StudioApi }) {
               <PublishProgressControl key={api.activeDraftId ?? 'active'}
                 platforms={api.platforms} activeId={state.platform} progress={state.publishProgress}
                 draftStatus={api.draftStatus} onRetrySave={api.retryDraftSave}
-                markBlockReason={api.copyBlockReason}
+                markBlockReason={templateTrial ? '先应用或退出试排，再标记正式成稿。' : api.copyBlockReason}
                 onUpdate={(id, status, advance) => {
                   const next = api.updatePublishProgress(id, status, advance)
                   if (next) publishTabToFocus.current = next
@@ -323,8 +345,10 @@ export function StudioApp({ api }: { readonly api: StudioApi }) {
                       key={`${platform.id}:${focused}`}
                       platform={platform}
                       selected={activeTemplate}
+                      trying={templateTrial?.template}
+                      triggerRef={templateTrigger}
                       blocked={editing && !focused ? '先点「完成编辑」，再切换模板。' : templateBlockReason ?? templateConflict}
-                      onSelect={api.selectTemplate}
+                      onSelect={api.tryTemplate}
                     />
                   ) : null}
                   linkAction={state.liveLink || (api.patchBlockReason === null && api.succeededPlatforms.length > 1) ? (
@@ -347,6 +371,7 @@ export function StudioApp({ api }: { readonly api: StudioApi }) {
                     void api.copy('body', previewWarnings)
                   }}
                   onDismissManual={api.dismissManualCopy}
+                  onRevealAppliedBody={templateTrial ? cancelTrialAndRestoreFocus : undefined}
                 />
               )}
               publishReview={api.publishReview}
@@ -354,6 +379,10 @@ export function StudioApp({ api }: { readonly api: StudioApi }) {
               onLocateSource={locateSource}
               platform={platform}
               template={activeTemplate}
+              templateTrial={templateTrial}
+              onCancelTemplateTrial={cancelTrialAndRestoreFocus}
+              onApplyTemplateTrial={api.applyTemplateTrial}
+              onFinishTemplateTrial={focusTemplateTrigger}
               status={api.status}
               document={api.document}
               failure={api.failure}

@@ -46,6 +46,7 @@ try {
     await picker.click()
     await choice(name).click()
     await gallery.waitFor({ state: 'hidden' })
+    await page.getByRole('button', { name: /^应用到/u }).click()
     assert.equal(await picker.getAttribute('aria-label'), `排版模板：${name}`)
   }
 

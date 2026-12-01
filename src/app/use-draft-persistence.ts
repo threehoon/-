@@ -203,6 +203,36 @@ export function useDraftPersistence(restore: (store: DraftStore) => void) {
     }
   }, [cleanSession, updateSummary])
 
+  const togglePin = useCallback(async (draft: DraftSummary, pinned: boolean) => {
+    const current = await cleanSession()
+    try {
+      const summary = await current.store.setPinned(draft, pinned)
+      if (session.current !== current) return
+      updateSummary(summary)
+    } catch (error) {
+      if (error instanceof DraftConflict) throw new Error('草稿已在另一标签页更新或删除，标记未保存。请刷新后重试。')
+      throw new Error('未能更新特别保存标记，请重试。')
+    }
+  }, [cleanSession, updateSummary])
+
+  const duplicate = useCallback(async (draft: DraftSummary, prepare: (snapshot: Snapshot) => StudioState) => {
+    const current = await cleanSession()
+    try {
+      const copied = await current.store.duplicate(draft, prepare)
+      if (session.current === current) {
+        current.canSave = true
+        nameRef.current = current.store.activeName
+        updateSummary(copied.summary)
+        setActiveId(copied.summary.id)
+        setStatus(copied.state.markdown ? 'saved' : 'ready')
+      }
+      return copied.state
+    } catch (error) {
+      if (error instanceof DraftConflict) throw new Error('这份草稿刚被另一标签页更新，复制未执行。请刷新后重试。')
+      throw new Error('未能复制这份草稿，原稿已保留。')
+    }
+  }, [cleanSession, updateSummary])
+
   const refresh = useCallback(async () => {
     const current = session.current
     if (!current) throw new Error('本机草稿存储不可用。')
@@ -218,6 +248,6 @@ export function useDraftPersistence(restore: (store: DraftStore) => void) {
   const currentName = useCallback(() => nameRef.current, [])
 
   return {
-    status, save, replace, drafts, activeId, create, switchTo, remove, rename, refresh, currentName,
+    status, save, replace, drafts, activeId, create, switchTo, remove, rename, togglePin, duplicate, refresh, currentName,
   }
 }

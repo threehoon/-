@@ -713,6 +713,13 @@ describe('工作台整页流程', () => {
     return button
   }
 
+  function applyTemplateChoice(name: string) {
+    act(() => templateChoice(name).click())
+    const apply = container.querySelector<HTMLButtonElement>('.template-trial__actions .btn--primary')
+    if (!apply) throw new Error(`没有生成可应用的试排稿：${name}`)
+    act(() => apply.click())
+  }
+
   function changeBodyParagraph(text: string) {
     const paragraph = container.querySelector<HTMLElement>('.article p')
     if (!paragraph) throw new Error('找不到正文段落')
@@ -721,6 +728,22 @@ describe('工作台整页流程', () => {
       paragraph.dispatchEvent(new Event('input', { bubbles: true }))
     })
   }
+
+  it('用当前稿试排，取消时不替换已应用的模板或正文', async () => {
+    renderApp()
+    typeSource('# 当前稿标题\n\n## 有辨识度的小节\n\n当前稿正文。')
+    await typesetWithShortcut()
+    const original = container.querySelector('#platform-article h2')?.getAttribute('style')
+    act(() => templateChoice('清爽留白').click())
+    expect(templateChoice('观点蓝调').getAttribute('aria-pressed')).toBe('true')
+    const trial = container.querySelector('[data-template-trial-preview]')
+    expect(trial?.textContent).toContain('当前稿正文。')
+    expect(trial?.querySelector('h2[style]')?.getAttribute('style')).not.toBe(original)
+    expect(container.querySelector('#platform-article h2')?.getAttribute('style')).toBe(original)
+    act(() => buttonByText('取消试排').click())
+    expect(container.querySelector('[data-template-trial-preview]')).toBeNull()
+    expect(container.querySelector('#platform-article h2')?.getAttribute('style')).toBe(original)
+  })
 
   it.each([0, 1])('换版只更新当前平台（标签 %s），标题改动不覆盖其他平台', async (index) => {
     renderApp()
@@ -733,7 +756,7 @@ describe('工作台整页流程', () => {
     const classic = container.querySelector('.article h2')?.getAttribute('style')
     const render = vi.spyOn(corePorts, 'typeset')
     try {
-      act(() => templateChoice('清爽留白').click())
+      applyTemplateChoice('清爽留白')
       expect(render).toHaveBeenCalledOnce()
       expect(render.mock.calls[0]?.[1]).toMatchObject({ id: index === 0 ? 'wechat' : 'toutiao' })
       expect(queryText('.status-chip')).toBe(timestamp)
@@ -743,7 +766,7 @@ describe('工作台整页流程', () => {
       expect(templateChoice('杂志长文').disabled).toBe(true)
       act(() => setValue(titleField(), '独立标题'))
       act(() => buttonByText('完成编辑').click())
-      act(() => templateChoice('杂志长文').click())
+      applyTemplateChoice('杂志长文')
       expect(templateChoice('杂志长文').getAttribute('aria-pressed')).toBe('true')
       expect(queryText('.article-title')).toBe('独立标题')
       act(() => tabs[1 - index]?.click())
@@ -754,7 +777,7 @@ describe('工作台整页流程', () => {
       expect(templateChoice('杂志长文').getAttribute('aria-pressed')).toBe('true')
       await typesetWithShortcut()
       expect(templateChoice('杂志长文').getAttribute('aria-pressed')).toBe('true')
-      act(() => templateChoice('观点蓝调').click())
+      applyTemplateChoice('观点蓝调')
       expect(container.querySelector('.article h2')?.getAttribute('style')).toBe(classic)
       expect(sourceDraft()).toBe(markdown)
     } finally {
@@ -775,7 +798,7 @@ describe('工作台整页流程', () => {
       const render = vi.spyOn(corePorts, 'typeset')
       try {
         expect(templateChoice('杂志长文').disabled).toBe(false)
-        act(() => templateChoice('杂志长文').click())
+        applyTemplateChoice('杂志长文')
         expect(render).toHaveBeenCalledOnce()
         expect(render.mock.calls[0]?.[1]).toMatchObject({ id: platform })
         expect(container.querySelector('.article h2')?.getAttribute('style')).not.toBe(headingStyle)
@@ -862,7 +885,7 @@ describe('工作台整页流程', () => {
     failImage()
     expect(queryText('.compat__message')).toContain('加载失败')
     act(() => tabs[0]?.click())
-    act(() => templateChoice('暖纸手记').click())
+    applyTemplateChoice('暖纸手记')
     expect(queryText('.compat__message')).not.toContain('加载失败')
     act(() => tabs[1]?.click())
     expect(queryText('.compat__message')).toContain('加载失败')
@@ -898,7 +921,7 @@ describe('工作台整页流程', () => {
       expect(container.querySelector('.article')?.innerHTML).toBe(before)
       expect(templateChoice('观点蓝调').getAttribute('aria-pressed')).toBe('true')
       expect(buttonByText('复制正文').disabled).toBe(false)
-      act(() => templateChoice('清爽留白').click())
+      applyTemplateChoice('清爽留白')
       expect(queryText('.wechat-templates__notice')).toBe('')
       expect(templateChoice('清爽留白').getAttribute('aria-pressed')).toBe('true')
     } finally {
@@ -1114,7 +1137,7 @@ describe('工作台整页流程', () => {
       expect(queryText('.article-title')).toBe('联动后的标题')
       expect(queryText('.article')).toContain('知乎联动编辑后的正文。')
       expect(templateChoice('水墨国风').disabled).toBe(false)
-      act(() => templateChoice('水墨国风').click())
+      applyTemplateChoice('水墨国风')
       expect(templateChoice('水墨国风').getAttribute('aria-pressed')).toBe('true')
       expect(container.querySelector('.article section')?.getAttribute('style')).toContain('#1d2624')
       expect(queryText('.article')).toContain('知乎联动编辑后的正文。')
@@ -1124,7 +1147,7 @@ describe('工作台整页流程', () => {
       // 在专注编辑模式下对联动目标继续换版为「暖纸手记」
       act(() => buttonByText('专注编辑').click())
       expect(templateChoice('暖纸手记').disabled).toBe(false)
-      act(() => templateChoice('暖纸手记').click())
+      applyTemplateChoice('暖纸手记')
       expect(templateChoice('暖纸手记').getAttribute('aria-pressed')).toBe('true')
       expect(container.querySelector('.article section')?.getAttribute('style')).toContain('#fdfaf4')
       expect(titleField().value).toBe('联动后的标题')
@@ -1133,7 +1156,7 @@ describe('工作台整页流程', () => {
       // 回到来源平台知乎，可无损映射时也能换版为「极简黑白」，且后续编辑继续沿用搜狐号「暖纸手记」
       act(() => document.getElementById('platform-tab-zhihu')?.click())
       expect(templateChoice('极简黑白').disabled).toBe(false)
-      act(() => templateChoice('极简黑白').click())
+      applyTemplateChoice('极简黑白')
       expect(templateChoice('极简黑白').getAttribute('aria-pressed')).toBe('true')
       expect(container.querySelector('.article section')?.getAttribute('style')).toContain('#141414')
 
@@ -1170,7 +1193,7 @@ describe('工作台整页流程', () => {
       act(() => buttonByText('跟随知乎').click())
       act(() => buttonByText('停止联动').click())
       expect(templateChoice('森系轻读').disabled).toBe(false)
-      act(() => templateChoice('森系轻读').click())
+      applyTemplateChoice('森系轻读')
       expect(templateChoice('森系轻读').getAttribute('aria-pressed')).toBe('true')
       expect(container.querySelector('.article section')?.getAttribute('style')).toContain('#1d2b24')
 

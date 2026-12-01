@@ -130,9 +130,46 @@ describe('发布预检面板', () => {
     expect(terms('.publish-review__check')).not.toContain('已按当前正文检测')
   })
 
+  it('干净成稿直接列出未命中的实际规则和人工核对项', () => {
+    render(resultOf('<p>欢迎参加。</p>'))
+    expect(terms('.publish-review__verdict')).toContain('已按当前标题和正文检查 8 项平台规则')
+    expect(terms('.publish-review__verdict')).toContain('0 项规则命中')
+    expect(terms('.publish-review__passed')).toContain('可能含电话号码')
+    expect(host.querySelectorAll('.publish-review__passed li')).toHaveLength(8)
+    expect(terms('.publish-review__manual')).toContain('授权')
+    expect(host.querySelector('.publish-review__manual')?.closest('details')).toBeNull()
+    expect(terms('.publish-review__note')).toMatch(/一键检测.*平台规则.*校对工具.*错别字/u)
+  })
+
+  it('同一规则多处命中时，区分规则数与风险位置数', () => {
+    render(resultOf('<p>联系电话：138 0000 0000</p><p>联系电话：138 0000 1111</p>'))
+    expect(terms('.publish-review__verdict')).toContain('1 项规则命中')
+    expect(terms('.publish-review__verdict')).toContain('2 处疑似风险')
+    expect(host.querySelectorAll('.publish-review__passed li')).toHaveLength(7)
+    expect(terms('.publish-review__passed')).not.toContain('可能含电话号码')
+  })
+
+  it('自动检查失败时没有通过项或命中结论', () => {
+    render({ status: 'unavailable' })
+    expect(terms('.publish-review__verdict')).toContain('检查未完成')
+    expect(host.querySelector('.publish-review__passed')).toBeNull()
+    expect(terms('.publish-review__verdict')).not.toContain('已按当前')
+  })
+
+  it('手动检测失败时不显示通过项或已完成时间', () => {
+    render(resultOf('<p>欢迎参加。</p>'))
+    article.remove()
+    act(() => button('一键检测').click())
+    expect(terms('.publish-review__verdict')).toContain('重新检测未完成')
+    expect(host.querySelector('.publish-review__passed')).toBeNull()
+    expect(terms('.publish-review__check')).not.toContain('已按当前正文检测')
+  })
+
   it('源稿改过时不假装检测过，并说明为什么不能检测', () => {
     render(null, 'stale')
     expect(terms('.publish-review__status')).toBe('结果已过期，请重新排版')
+    expect(terms('.publish-review__verdict')).toBe('微信公众号结果已过期，请重新排版')
+    expect(host.querySelector('.publish-review__passed')).toBeNull()
     expect(button('一键检测').disabled).toBe(true)
     expect(terms('#publish-review-block')).toContain('重新排版后再检测')
     // 禁用原因留在折叠区外面，键盘用户即使跳过了不可聚焦的按钮也能读到。

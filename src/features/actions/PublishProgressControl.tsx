@@ -42,7 +42,7 @@ export function PublishProgressControl({
   const saveWarning = SAVE_WARNINGS[draftStatus]
 
   return (
-    <div className="publish-progress" onKeyDown={(event) => {
+    <div className="publish-progress" data-publish-progress-open={open ? '' : undefined} onKeyDown={(event) => {
       if (!open || event.key !== 'Escape' || event.repeat || event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229) return
       event.preventDefault()
       event.stopPropagation()

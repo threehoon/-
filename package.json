@@ -21,6 +21,7 @@
     "test:publish-progress-browser": "node scripts/verify-publish-progress.mjs",
     "test:live-link-browser": "node scripts/verify-live-link.mjs",
     "test:templates-browser": "node scripts/verify-wechat-templates.mjs",
+    "test:layout-trial-browser": "node scripts/verify-layout-trial.mjs",
     "test:watch": "vitest",
     "preview": "vite preview --port 4173 --strictPort"
   },

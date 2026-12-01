@@ -119,9 +119,13 @@ try {
   await tab('sohu').click()
   assert.equal(await article.locator('table').count(), 1)
   assert.equal(await article.locator('a').getAttribute('href'), 'https://www.gov.cn/')
-  // 联动目标平台可直接切换分类模板，且在各视口下弹窗无横向溢出
+  // 联动目标平台可试排并应用分类模板，且在各视口下弹窗无横向溢出
   const templateTrigger = page.locator('.wechat-templates__trigger')
   const templatePopover = page.locator('.wechat-templates__popover')
+  const applyTemplate = async () => {
+    await templatePopover.waitFor({ state: 'hidden' })
+    await page.getByRole('button', { name: /^应用到/u }).click()
+  }
   await templateTrigger.click()
   await templatePopover.waitFor({ state: 'visible' })
   for (const [width, height] of [[1440, 900], [1024, 900], [390, 844]]) {
@@ -134,7 +138,7 @@ try {
   await templatePopover.getByRole('button', { name: /生活随笔/u }).click()
   assert.equal(await templatePopover.getByRole('button', { name: '观点蓝调', exact: true }).count(), 0)
   await templatePopover.getByRole('button', { name: '暖纸手记', exact: true }).click()
-  await templatePopover.waitFor({ state: 'hidden' })
+  await applyTemplate()
   assert.match(await article.locator('section').first().getAttribute('style'), /#fdfaf4/i)
   assert.match(await article.textContent(), /同步前，来源已改/)
   await tab('qq').click()
@@ -186,7 +190,7 @@ try {
   await templateTrigger.click()
   await templatePopover.getByRole('button', { name: /知识干货/u }).click()
   await templatePopover.getByRole('button', { name: '极简黑白', exact: true }).click()
-  await templatePopover.waitFor({ state: 'hidden' })
+  await applyTemplate()
   assert.equal(await previewTitle.textContent(), '实时联动标题')
   assert.match(await article.textContent(), /更新后的两平台正文/)
   await article.getByAltText('现场配图').evaluate((node) => node.decode())
@@ -202,7 +206,7 @@ try {
   await templateTrigger.click()
   await templatePopover.getByRole('button', { name: /观点长文/u }).click()
   await templatePopover.getByRole('button', { name: '水墨国风', exact: true }).click()
-  await templatePopover.waitFor({ state: 'hidden' })
+  await applyTemplate()
   await article.getByRole('heading', { name: headingText, level: 2 }).waitFor()
   await tab('sohu').click()
   assert.equal(await previewTitle.textContent(), '实时联动标题')
@@ -239,7 +243,7 @@ try {
   await templatePopover.waitFor({ state: 'visible' })
   await templatePopover.getByRole('button', { name: /观点长文/u }).click()
   await templatePopover.getByRole('button', { name: '水墨国风', exact: true }).click()
-  await templatePopover.waitFor({ state: 'hidden' })
+  await applyTemplate()
   assert.match(await article.locator('section').first().getAttribute('style'), /#1d2624/i)
   assert.equal(await previewTitle.textContent(), '仅搜狐更新')
   await article.getByAltText('现场配图').evaluate((node) => node.decode())

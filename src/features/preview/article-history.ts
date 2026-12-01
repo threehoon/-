@@ -1,5 +1,5 @@
 type Point = { readonly path: readonly number[]; readonly offset: number }
-type Bookmark = { readonly anchor: Point; readonly focus: Point }
+type Bookmark = { readonly anchor: Point; readonly focus: Point; readonly plainContinuation?: boolean }
 type Snapshot = { readonly html: string; readonly selection: Bookmark | null }
 export type HistoryAction = 'undo' | 'redo'
 
@@ -22,12 +22,12 @@ function pointIn(article: HTMLElement, node: Node, offset: number): Point | null
   return { path: path.reverse(), offset }
 }
 
-export function bookmarkArticle(article: HTMLElement): Bookmark | null {
+export function bookmarkArticle(article: HTMLElement, plainContinuation = false): Bookmark | null {
   const selection = article.ownerDocument.getSelection()
   if (!selection?.anchorNode || !selection.focusNode) return null
   const anchor = pointIn(article, selection.anchorNode, selection.anchorOffset)
   const focus = pointIn(article, selection.focusNode, selection.focusOffset)
-  return anchor && focus ? { anchor, focus } : null
+  return anchor && focus ? { anchor, focus, ...(plainContinuation ? { plainContinuation } : {}) } : null
 }
 
 function resolvePoint(article: HTMLElement, point: Point): [Node, number] | null {

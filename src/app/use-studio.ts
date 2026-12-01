@@ -12,6 +12,7 @@ import type {
   WechatTemplateId,
 } from '@/core/types'
 import { DEFAULT_PLATFORM_ID, PLATFORMS } from '@/platforms/registry'
+import { wechatBodyClipboardHtml } from '@/platforms/wechat/clipboard-html'
 import type { StudioPorts } from './ports'
 import { readMarkdownFile } from '@/features/source/import-markdown'
 import { censusOf, parseInertArticleHtml, type ContentCensus } from '@/features/preview/content-census'
@@ -47,6 +48,27 @@ import { configureLiveLink, followLiveLink, projectLiveBody, renderPortableBody 
 const COPY_NOTICE_MS = 2000
 const NO_WARNINGS: readonly CompatWarning[] = []
 
+type TemplateApply = Extract<StudioEvent, { type: 'template/applied' }>
+
+interface TemplateTrial {
+  readonly template: WechatTemplateId
+  readonly document: RenderedDocument
+}
+
+interface PreparedTemplateTrial extends TemplateTrial {
+  readonly snapshot: StudioState
+  readonly event: TemplateApply
+}
+
+function canApplyTrial(trial: PreparedTemplateTrial, current: StudioState): boolean {
+  const { snapshot } = trial
+  return !current.typesetting && !current.typesetFailure &&
+    current.platform === snapshot.platform && current.generation === snapshot.generation &&
+    current.report === snapshot.report && current.revision === snapshot.revision &&
+    current.bodyPatches === snapshot.bodyPatches && current.titleOverrides === snapshot.titleOverrides &&
+    current.liveLink === snapshot.liveLink
+}
+
 interface ParseState {
   readonly document: ParsedDocument | null
   readonly error: string | null
@@ -66,6 +88,8 @@ export interface StudioApi {
   readonly selectDraft: (id: string) => Promise<void>
   readonly deleteDraft: (draft: DraftSummary) => Promise<void>
   readonly renameDraft: (draft: DraftSummary, name: string) => Promise<void>
+  readonly toggleDraftPin: (draft: DraftSummary, pinned: boolean) => Promise<void>
+  readonly duplicateDraft: (draft: DraftSummary) => Promise<void>
   readonly exportBackup: () => Promise<void>
   readonly importBackup: (file: File) => Promise<boolean>
   readonly platforms: readonly PlatformDefinition[]
@@ -90,7 +114,10 @@ export interface StudioApi {
   readonly selectPlatform: (platform: StudioState['platform']) => void
   readonly updatePublishProgress: (platform: PlatformId, status: PublishProgressUpdate, advance?: boolean) => PlatformId | undefined
   readonly setAllPublishTargets: (selected: boolean) => void
-  readonly selectTemplate: (template: WechatTemplateId) => string | null
+  readonly templateTrial: TemplateTrial | null
+  readonly tryTemplate: (template: WechatTemplateId) => string | null
+  readonly cancelTemplateTrial: () => void
+  readonly applyTemplateTrial: () => string | null
   readonly editBody: (html: string, plainText: string) => void
   readonly hasPlatformEdits: boolean
   readonly patchBlockReason: string | null
@@ -162,6 +189,8 @@ function typesetInput(ports: StudioPorts, state: StudioState, platformTemplates 
 
 export function useStudio(ports: StudioPorts): StudioApi {
   const [state, setState] = useState(() => createInitialState({ platform: DEFAULT_PLATFORM_ID }))
+  const [templateTrial, setTemplateTrial] = useState<PreparedTemplateTrial | null>(null)
+  const cancelTemplateTrial = useCallback(() => setTemplateTrial(null), [])
   // Commit in event order even before React renders: an immediate copy or typeset must see
   // the last confirmed composition/input; late work must never write to a newer source.
   const stateRef = useRef(state)
@@ -172,13 +201,14 @@ export function useStudio(ports: StudioPorts): StudioApi {
   const restore = useCallback((store: DraftStore) => {
     if (!store.snapshot) return
     const restored = restoreDraft(store.snapshot, stateRef.current, ownedObjectUrls.current)
+    setTemplateTrial(null)
     stateRef.current = restored
     setState(restored)
   }, [])
   const {
     status: draftStatus, save, replace, drafts, activeId: activeDraftId,
     create: createDraftRecord, switchTo: switchDraftRecord, remove: removeDraftRecord, refresh: refreshDrafts,
-    rename: renameDraftRecord, currentName: currentDraftName,
+    rename: renameDraftRecord, togglePin: toggleDraftPinRecord, duplicate: duplicateDraftRecord, currentName: currentDraftName,
   } = useDraftPersistence(restore)
   const retryDraftSave = useCallback(() => {
     if (draftStatus === 'save-error' && !replacingDraft.current) save(stateRef.current, ownedObjectUrls.current)
@@ -188,6 +218,7 @@ export function useStudio(ports: StudioPorts): StudioApi {
     const next = reconcilePublishProgress(previous, updated)
     stateRef.current = next
     setState(next)
+    setTemplateTrial((trial) => trial && !canApplyTrial(trial, next) ? null : trial)
     if (draftChanged(previous, next)) save(next, ownedObjectUrls.current)
   }, [save])
   const dispatch = useCallback((event: StudioEvent) => {
@@ -219,6 +250,7 @@ export function useStudio(ports: StudioPorts): StudioApi {
       noticeTimer.current = null
     }
     for (const [url, image] of images) ownedObjectUrls.current.set(url, image)
+    setTemplateTrial(null)
     stateRef.current = next
     setState(next)
   }, [])
@@ -262,6 +294,15 @@ export function useStudio(ports: StudioPorts): StudioApi {
     await renameDraftRecord(draft, name)
     return null
   }), [changeDraft, renameDraftRecord])
+
+  const toggleDraftPin = useCallback((draft: DraftSummary, pinned: boolean) => changeDraft(async () => {
+    await toggleDraftPinRecord(draft, pinned)
+    return null
+  }), [changeDraft, toggleDraftPinRecord])
+
+  const duplicateDraft = useCallback((draft: DraftSummary) => changeDraft((initial, images) =>
+    duplicateDraftRecord(draft, (snapshot) => restoreDraft(snapshot, initial, images)),
+  ), [changeDraft, duplicateDraftRecord])
 
   const exportBackup = useCallback(async () => {
     const snapshot = stateRef.current
@@ -367,11 +408,12 @@ export function useStudio(ports: StudioPorts): StudioApi {
   }, [dispatch])
 
   const updatePublishProgress = useCallback((platform: PlatformId, status: PublishProgressUpdate, advance = false) => {
+    if (status === 'sent' && templateTrial) return
     const before = stateRef.current.platform
     dispatch({ type: 'publish/updated', platform, status, advance })
     const after = stateRef.current.platform
     return before !== after ? after : undefined
-  }, [dispatch])
+  }, [dispatch, templateTrial])
 
   const setAllPublishTargets = useCallback((selected: boolean) => {
     dispatch({ type: 'publish/targets-set', selected })
@@ -395,18 +437,22 @@ export function useStudio(ports: StudioPorts): StudioApi {
     }, 0)
   }, [dispatch, ports])
 
-  const selectTemplate = useCallback((template: WechatTemplateId): string | null => {
+  const tryTemplate = useCallback((template: WechatTemplateId): string | null => {
     const snapshot = stateRef.current
-    if (template === selectActiveTemplate(snapshot)) return null
+    if (template === selectActiveTemplate(snapshot)) {
+      setTemplateTrial(null)
+      return null
+    }
     const { platform } = snapshot
     const current = selectActiveDocument(snapshot)
-    if (!snapshot.report || snapshot.typesetFailure || selectCopyBlockReason(snapshot) ||
+    if (replacingDraft.current || !snapshot.report || snapshot.typesetFailure || selectCopyBlockReason(snapshot) ||
       !current || !hasCopyableBody(current)) return '当前成稿不能换版。请先生成当前平台可复制的正文。'
     const conflict = selectTemplateEditConflict(snapshot)
     if (conflict) return conflict
     try {
       const templates = { ...snapshot.platformTemplates, [platform]: template }
       const patch = snapshot.bodyPatches[platform]
+      let event: TemplateApply
       if (!patch) {
         const report = ports.typeset(typesetInput(ports, snapshot, templates), platformOf(platform))
         const outcome = report.results.find((entry) => entry.platform === platform)?.outcome
@@ -418,7 +464,7 @@ export function useStudio(ports: StudioPorts): StudioApi {
         if (previous?.ok && previous.document.plainText !== outcome.document.plainText) {
           return '换版会改变正文文字，已保留当前成稿。请核对源稿后再试。'
         }
-        dispatch({ type: 'template/applied', platform, template, baselineReport: snapshot.report, revision: snapshot.revision, document: outcome.document })
+        event = { type: 'template/applied', platform, template, baselineReport: snapshot.report, revision: snapshot.revision, document: outcome.document }
       } else {
         const synced = isSyncedBodyPatch(patch)
         const portableBody = synced ? patch.linkedMarkdown : projectLiveBody(snapshot, platform)
@@ -467,26 +513,33 @@ export function useStudio(ports: StudioPorts): StudioApi {
         } catch {
           // 源稿基准重排失败时保留旧基准，仍应用已成功重排的同步正文补丁。
         }
-        dispatch({
-          type: 'template/applied',
-          platform,
-          template,
-          baselineReport: snapshot.report,
-          revision: snapshot.revision,
-          document: baseDocument,
-          bodyPatch: nextPatch,
-        })
+        event = { type: 'template/applied', platform, template, baselineReport: snapshot.report, revision: snapshot.revision, document: baseDocument, bodyPatch: nextPatch }
       }
-      if (stateRef.current.platformTemplates[platform] !== template) return '稿件已变化，未切换模板。请检查当前成稿后重试。'
-      if (noticeTimer.current !== null) {
-        window.clearTimeout(noticeTimer.current)
-        noticeTimer.current = null
-      }
+      const prepared = studioReducer(snapshot, event)
+      const candidate = prepared === snapshot ? null : selectActiveDocument(prepared)
+      if (!candidate) return '没有生成试排稿，当前成稿已保留。'
+      setTemplateTrial({ template, snapshot, event, document: candidate })
       return null
     } catch (error) {
       return `未切换模板，当前成稿已保留。请重试：${reasonOf(error)}`
     }
-  }, [dispatch, ports])
+  }, [ports])
+
+  const applyTemplateTrial = useCallback((): string | null => {
+    const snapshot = stateRef.current
+    if (!templateTrial || replacingDraft.current || !canApplyTrial(templateTrial, snapshot)) {
+      return '稿件已变化，未切换模板。请重新试排。'
+    }
+    dispatch(templateTrial.event)
+    if (stateRef.current.platformTemplates[snapshot.platform] !== templateTrial.template) {
+      return '稿件已变化，未切换模板。请重新试排。'
+    }
+    if (noticeTimer.current !== null) {
+      window.clearTimeout(noticeTimer.current)
+      noticeTimer.current = null
+    }
+    return null
+  }, [dispatch, templateTrial])
 
   const originalBody = selectPlatformResult(state, state.platform)?.outcome
   const originalDocument = originalBody?.ok ? originalBody.document : null
@@ -646,7 +699,9 @@ export function useStudio(ports: StudioPorts): StudioApi {
       dispatch({ type: 'copy/manual-dismissed' })
 
       try {
-        const result = await ports.copyRichText(payload)
+        const result = await ports.copyRichText(platform === 'wechat' && kind === 'body'
+          ? { ...payload, html: wechatBodyClipboardHtml(payload.html) }
+          : payload)
         if (!isCurrent()) return
         if (result.ok) {
           dispatch({ type: 'copy/succeeded', kind, platform, mode: result.mode })
@@ -768,6 +823,8 @@ export function useStudio(ports: StudioPorts): StudioApi {
     selectDraft,
     deleteDraft,
     renameDraft,
+    toggleDraftPin,
+    duplicateDraft,
     exportBackup,
     importBackup,
     platforms: PLATFORMS,
@@ -792,7 +849,10 @@ export function useStudio(ports: StudioPorts): StudioApi {
     selectPlatform,
     updatePublishProgress,
     setAllPublishTargets,
-    selectTemplate,
+    templateTrial: changingDraft || restoringBackup ? null : templateTrial,
+    tryTemplate,
+    cancelTemplateTrial,
+    applyTemplateTrial,
     editBody,
     hasPlatformEdits: hasPlatformEdits(state),
     patchBlockReason: selectPatchBlockReason(state),

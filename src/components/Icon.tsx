@@ -18,6 +18,7 @@ export type IconName =
   | 'file'
   | 'close'
   | 'edit'
+  | 'star'
 
 const SHAPES: Record<IconName, ReactNode> = {
   copy: (
@@ -83,6 +84,7 @@ const SHAPES: Record<IconName, ReactNode> = {
   ),
   edit: <path d="M10.5 3.5l2 2m-9 7 2.8-.6 7-7a1.4 1.4 0 0 0-2-2l-7 7-.8 2.6Z" />,
   close: <path d="M4.6 4.6l6.8 6.8M11.4 4.6l-6.8 6.8" />,
+  star: <path d="M8 2.6l1.7 3.4 3.8.6-2.75 2.65.65 3.75L8 11.2l-3.4 1.8.65-3.75L2.5 6.6l3.8-.6z" />,
 }
 
 export interface IconProps extends Omit<SVGProps<SVGSVGElement>, 'name'> {

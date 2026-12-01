@@ -1,5 +1,7 @@
-import { useId, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import { DEFAULT_ARTICLE_FONT } from '@/core/render/article-font'
+import { stripArticleSourceMarkers } from '@/core/render/source-markers'
+import { WECHAT_TEMPLATES } from '@/platforms/wechat/theme'
 import type {
   CompatWarning,
   CompatibilityLocation,
@@ -78,6 +80,10 @@ function FocusCanvasControl({ size, onChange }: { readonly size: FocusCanvasSize
 export interface PreviewPanelProps {
   readonly platform: PlatformDefinition
   readonly template?: WechatTemplateId
+  readonly templateTrial?: StudioApi['templateTrial']
+  readonly onCancelTemplateTrial?: StudioApi['cancelTemplateTrial']
+  readonly onApplyTemplateTrial?: StudioApi['applyTemplateTrial']
+  readonly onFinishTemplateTrial?: () => void
   readonly status: StudioStatus
   readonly document: RenderedDocument | null
   readonly failure: RenderFailure | null
@@ -143,6 +149,10 @@ function PlatformTitleInput({ value, onEdit }: { readonly value: string; readonl
 export function PreviewPanel({
   platform,
   template,
+  templateTrial,
+  onCancelTemplateTrial,
+  onApplyTemplateTrial,
+  onFinishTemplateTrial,
   status,
   document,
   failure,
@@ -228,8 +238,18 @@ export function PreviewPanel({
     )
     return (
       <>
-        {renderActions?.(action, focusAction, isEditing, templateBlockReason)}
-        {tools}
+        {renderActions?.(templateTrial ? null : action, templateTrial ? null : focusAction, isEditing, templateBlockReason)}
+        {templateTrial ? (
+          <TemplateTrialNotice
+            key={templateTrial.template}
+            platform={platform.name}
+            template={templateTrial.template}
+            applied={template}
+            onCancel={onCancelTemplateTrial}
+            onApply={onApplyTemplateTrial}
+            onFinished={onFinishTemplateTrial}
+          />
+        ) : tools}
         <section className="preview" style={focusStyle} aria-label={`${platform.name}预览`}>
           <div className="preview__notices">
             {isStale && report?.typesetAt ? (
@@ -253,7 +273,7 @@ export function PreviewPanel({
             role="group"
             aria-label={`${platform.name}成稿预览画布，可滚动`}
           >
-            <div className="preview__mast" data-editing={isEditing}>
+            <div className="preview__mast" data-editing={isEditing} hidden={Boolean(templateTrial)}>
               {publishReview !== undefined ? (
                 <PublishReview
                   key={`${platform.id}:${generation}`}
@@ -336,6 +356,7 @@ export function PreviewPanel({
               <div
                 ref={canvas}
                 className="preview-canvas"
+                hidden={Boolean(templateTrial)}
                 data-platform={platform.id}
                 data-article-template={template}
                 data-editing={isEditing}
@@ -363,6 +384,16 @@ export function PreviewPanel({
                     标题单独显示、单独复制，不包含在正文里。
                   </p>
                 )}
+              </div>
+            ) : null}
+
+            {templateTrial ? (
+              <div className="preview-canvas" data-platform={platform.id} data-article-template={templateTrial.template}
+                data-template-trial-preview data-editing={focused} aria-label={`${platform.name}试排预览`}>
+                {templateTrial.document.title === null ? null : (
+                  <h2 className="article-title" style={{ fontFamily: DEFAULT_ARTICLE_FONT }}>{templateTrial.document.title}</h2>
+                )}
+                <article className="article" dangerouslySetInnerHTML={{ __html: stripArticleSourceMarkers(templateTrial.document.html) }} />
               </div>
             ) : null}
 
@@ -400,5 +431,39 @@ export function PreviewPanel({
       focusCanvasControl={focused ? <FocusCanvasControl size={focusCanvas} onChange={changeFocusCanvas} /> : null}
       renderLayout={renderLayout}
     />
+  )
+}
+
+function TemplateTrialNotice({ platform, template, applied, onCancel, onApply, onFinished }: {
+  readonly platform: string
+  readonly template: WechatTemplateId
+  readonly applied?: WechatTemplateId
+  readonly onCancel?: () => void
+  readonly onApply?: () => string | null
+  readonly onFinished?: () => void
+}) {
+  const id = useId()
+  const [error, setError] = useState<string | null>(null)
+  const cancel = useRef<HTMLButtonElement>(null)
+  useEffect(() => cancel.current?.focus({ preventScroll: true }), [])
+  const trialName = WECHAT_TEMPLATES.find((item) => item.id === template)?.name
+  const appliedName = WECHAT_TEMPLATES.find((item) => item.id === applied)?.name
+  return (
+    <section className="template-trial" aria-labelledby={id}>
+      <div className="template-trial__summary">
+        <h2 id={id} role="status">试排中 · {trialName}</h2>
+        <p>还未应用。复制正文仍使用「{appliedName}」。</p>
+        {error ? <p className="template-trial__error" role="alert">{error}</p> : null}
+      </div>
+      <div className="template-trial__actions">
+        <button ref={cancel} className="btn btn--secondary btn--small" type="button" onClick={onCancel}>取消试排</button>
+        <button className="btn btn--primary btn--small" type="button" onClick={() => {
+          if (!onApply) return
+          const reason = onApply()
+          if (reason) setError(reason)
+          else onFinished?.()
+        }}>应用到{platform}</button>
+      </div>
+    </section>
   )
 }
