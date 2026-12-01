@@ -37,6 +37,8 @@ export function useDraftPersistence(restore: (store: DraftStore) => void) {
   const nameRef = useRef<string | null>(null)
 
   const selectActive = useCallback((id: string | null) => {
+    // Unblock writes only when leaving the stale editor or installing a freshly read/written draft.
+    if (session.current) session.current.conflicted = false
     activeIdRef.current = id
     setActiveId(id)
   }, [])
@@ -67,7 +69,7 @@ export function useDraftPersistence(restore: (store: DraftStore) => void) {
       const opened: DraftSession = { store, canSave: true, writing: null, conflicted: false }
       session.current = opened
       setDrafts(store.initialDrafts)
-      if (store.activeBroken) {
+      if (store.unreadableId !== null) {
         setStatus('draft-unreadable')
         return
       }
@@ -159,7 +161,6 @@ export function useDraftPersistence(restore: (store: DraftStore) => void) {
     try {
       const state = await current.store.switchTo(id, prepare)
       if (session.current === current) {
-        current.conflicted = false
         nameRef.current = current.store.activeName
         selectActive(id)
         setDirty(false)
@@ -174,24 +175,24 @@ export function useDraftPersistence(restore: (store: DraftStore) => void) {
 
   const remove = useCallback(async (draft: DraftSummary, prepare: (snapshot: Snapshot) => StudioState) => {
     const current = await writableSession()
+    const unreadableId = status === 'draft-unreadable' ? current.store.unreadableId ?? current.store.activeId : null
+    const deletingEditorDraft = (activeIdRef.current ?? unreadableId) === draft.id
     try {
-      const replacement = await current.store.remove(draft, prepare)
+      const replacement = await current.store.remove(draft, deletingEditorDraft ? prepare : undefined)
       if (session.current === current) {
         ++listing.current
-        if (replacement) {
-          setDrafts(replacement.remaining)
+        if (replacement) setDrafts(replacement.remaining)
+        else setDrafts((entries) => entries.filter(({ id }) => id !== draft.id))
+        if (replacement?.state) {
           nameRef.current = current.store.activeName
           selectActive(current.store.activeId)
           setDirty(false)
           setStatus(replacement.state.markdown ? 'saved' : 'ready')
-        } else {
-          setDrafts((entries) => entries.filter(({ id }) => id !== draft.id))
-          if (activeIdRef.current === draft.id) {
-            nameRef.current = null
-            selectActive(null)
-            setDirty(false)
-            setStatus('ready')
-          }
+        } else if (deletingEditorDraft) {
+          nameRef.current = null
+          selectActive(null)
+          setDirty(false)
+          setStatus('ready')
         }
       }
       return replacement?.state ?? null
@@ -199,14 +200,14 @@ export function useDraftPersistence(restore: (store: DraftStore) => void) {
       if (error instanceof DraftConflict) throw new Error('草稿已在另一标签页更新或删除。此次删除未执行；若本页有改动，请先备份再刷新。')
       throw new Error('未能删除所选草稿，当前稿件已保留。请重试。')
     }
-  }, [selectActive, writableSession])
+  }, [selectActive, status, writableSession])
 
   const rename = useCallback(async (draft: DraftSummary, name: string) => {
     const current = await writableSession()
     try {
       const summary = await current.store.rename(draft, name)
       if (session.current !== current) return
-      nameRef.current = current.store.activeName
+      if (activeIdRef.current === draft.id) nameRef.current = current.store.activeName
       updateSummary(summary)
     } catch (error) {
       if (error instanceof DraftConflict) throw new Error('草稿已在另一标签页更新或删除，重命名未执行。请刷新后重试。')
@@ -263,9 +264,10 @@ export function useDraftPersistence(restore: (store: DraftStore) => void) {
   }, [])
 
   const currentName = useCallback(() => nameRef.current, [])
+  const currentId = useCallback(() => activeIdRef.current, [])
 
   return {
     status, dirty, markDirty, save, create, replace, detach, drafts, activeId,
-    switchTo, remove, rename, togglePin, duplicate, refresh, currentName,
+    switchTo, remove, rename, togglePin, duplicate, refresh, currentName, currentId,
   }
 }

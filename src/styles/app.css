@@ -905,6 +905,15 @@ code {
 .publish-progress__quick .publish-progress__quick-action:not(:disabled):hover { box-shadow: inset 0 0 0 1px currentColor; }
 .publish-progress__quick-action:disabled { opacity: .55; cursor: not-allowed; }
 
+.publish-progress__unsaved {
+  align-self: center;
+  color: var(--warn);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+
+.publish-progress__unsaved:not(:empty) { padding-inline: var(--space-2); }
+
 .publish-progress__trigger {
   display: flex;
   align-items: center;

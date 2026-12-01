@@ -37,6 +37,7 @@ try {
   const ready = page.locator('.workspace[aria-busy="false"]')
   const saved = page.locator('.draft-status[data-state="saved"]')
   const progress = button('发稿进度')
+  const unsavedProgress = page.getByText('发稿进度未保存', { exact: true })
   const panel = page.getByRole('region', { name: '本稿发稿进度', exact: true })
   const panelButton = (name) => panel.getByRole('button', { name, exact: true })
   const checkbox = (name) => panel.getByRole('checkbox', { name, exact: true })
@@ -117,6 +118,14 @@ try {
       return item ? (await (await item.getType('text/html')).text()).includes(text) : false
     }, { text, body })
   }
+  const failNextDraftWrite = () => page.evaluate(() => {
+    const put = IDBObjectStore.prototype.put
+    IDBObjectStore.prototype.put = function (...args) {
+      if (this.name !== 'drafts') return put.apply(this, args)
+      IDBObjectStore.prototype.put = put
+      throw new DOMException('模拟本机配额不足', 'QuotaExceededError')
+    }
+  })
   const layout = async () => {
     await button('一键排版').click()
     await page.locator('.status-chip[data-state="typeset"]').waitFor()
@@ -173,7 +182,13 @@ try {
   await assertAutoAdvance('头条', true, '标记公众号后自动切到待发头条')
   await selectPlatform('公众号')
   await moveNext('头条')
+  await unsavedProgress.waitFor()
   await assertProgress({ 公众号: 'sent', 头条: 'pending' }, '手动切换到下一个待发也不改变进度')
+  await button('保存草稿').click()
+  const cancelNaming = page.getByRole('dialog', { name: '保存草稿' })
+  await cancelNaming.getByRole('button', { name: '取消', exact: true }).click()
+  await unsavedProgress.waitFor()
+  assert.equal(await saved.count(), 0, '取消首次命名不代表进度已保存')
   await openProgress()
   await markSent()
   await assertProgress({ 公众号: 'sent', 头条: 'sent' }, '头条也必须人工确认才为已发')
@@ -221,10 +236,12 @@ try {
   const progressA = { ...changed, 知乎: 'pending' }
   await assertProgress(progressA, '甲稿应同时保留待发、已发和有改动')
   await saveDraft(titleA)
+  await unsavedProgress.waitFor({ state: 'hidden' })
 
   await page.reload()
   await assertSource(markdownA)
   await assertProgress(progressA, '刷新后恢复甲稿的发稿进度')
+  assert.equal(await unsavedProgress.isVisible(), false, '重新打开已保存稿不应显示未保存进度')
   await openProgress()
   await assertTracked(['公众号', '头条', '知乎', '腾讯'], '刷新后已发、改过及待发平台仍处于跟踪中')
   await closeProgress()
@@ -259,21 +276,16 @@ try {
   await openProgress()
   await shortcut('撤销标记（当前平台）').click()
   await saveDraft()
-  await page.evaluate(() => {
-    const put = IDBObjectStore.prototype.put
-    IDBObjectStore.prototype.put = function (...args) {
-      if (this.name !== 'drafts') return put.apply(this, args)
-      IDBObjectStore.prototype.put = put
-      throw new DOMException('模拟本机配额不足', 'QuotaExceededError')
-    }
-  })
+  await failNextDraftWrite()
   await markSent()
   await button('保存草稿').click()
   await page.locator('.draft-status[data-state="save-error"]').waitFor()
+  await unsavedProgress.waitFor()
   await openProgress()
   await panel.getByText('当前进度尚未保存', { exact: false }).waitFor({ timeout: 2000 })
   await panelButton('重试保存').click()
   await saved.waitFor()
+  await unsavedProgress.waitFor({ state: 'hidden' })
   await page.reload()
   await assertSource(markdownB)
   await assertProgress(progressB, '重试后刷新应读到同一已发记录')
@@ -486,7 +498,23 @@ try {
   await assertCurrent('百家', '同一连击的第二次点击不能切换平台')
   await assertProgress(afterClick, '同一连击的第二次点击不能顺带标记下一平台')
   await markSent()
-  await assertProgress({ ...afterClick, 百家: 'sent' }, '随后一次独立单击仍可标记百家')
+  const latestProgress = { ...afterClick, 百家: 'sent' }
+  await assertProgress(latestProgress, '随后一次独立单击仍可标记百家')
+
+  await saveDraft()
+  await selectPlatform('知乎')
+  await button('编辑正文').click()
+  await page.getByRole('textbox', { name: '当前平台标题', exact: true }).fill('仅编辑未跟踪平台的标题')
+  await button('完成编辑').click()
+  await failNextDraftWrite()
+  await button('保存草稿').click()
+  await page.locator('.draft-status[data-state="save-error"]').waitFor()
+  await openProgress()
+  await panel.getByText('草稿尚未保存。重试保存后再刷新或离开。', { exact: true }).waitFor()
+  assert.equal(await unsavedProgress.isVisible(), false, '只改标题导致的草稿保存失败不是进度未保存')
+  await assertProgress(latestProgress, '保存失败不改变本来已保存的进度')
+  await panelButton('重试保存').click()
+  await saved.waitFor()
 
   assert.deepEqual(errors, [], '浏览器不能抛出未捕获异常')
   assert.equal(context.pages().length, 1, '发稿进度的本地操作不应打开其他页面')

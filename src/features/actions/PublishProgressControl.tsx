@@ -4,6 +4,12 @@ import { nextPublishPlatform, PUBLISH_STATUS_LABEL, type PublishProgress, type P
 import type { DraftStatus } from '@/app/use-draft-persistence'
 
 const SAVE_WARNINGS: Partial<Record<DraftStatus, string>> = {
+  'save-error': '草稿尚未保存。重试保存后再刷新或离开。',
+  conflict: '另一标签页已更新这篇草稿。刷新前请先导出本页改动。',
+  'load-error': '本机草稿存储不可用，改动只保留在当前页面。',
+}
+
+const PROGRESS_SAVE_WARNINGS: Partial<Record<DraftStatus, string>> = {
   'save-error': '当前进度尚未保存。重试保存后再刷新或离开。',
   conflict: '另一标签页已更新这篇草稿。刷新会丢失本页未保存的进度；整稿备份不含发稿进度。',
   'load-error': '本机草稿存储不可用，进度只保留在当前页面。',
@@ -15,6 +21,7 @@ interface PublishProgressControlProps {
   readonly progress: PublishProgress
   readonly markBlockReason: string | null
   readonly draftStatus: DraftStatus
+  readonly progressDirty: boolean
   readonly onRetrySave: () => void
   readonly onUpdate: (id: PlatformId, status: PublishProgressUpdate, advance?: boolean) => void
   readonly onSetAllTargets: (selected: boolean) => void
@@ -22,7 +29,7 @@ interface PublishProgressControlProps {
 }
 
 export function PublishProgressControl({
-  platforms, activeId, progress, markBlockReason, draftStatus, onRetrySave, onUpdate, onSetAllTargets, onNext,
+  platforms, activeId, progress, markBlockReason, draftStatus, progressDirty, onRetrySave, onUpdate, onSetAllTargets, onNext,
 }: PublishProgressControlProps) {
   const [open, setOpen] = useState(false)
   const panelId = useId()
@@ -39,7 +46,8 @@ export function PublishProgressControl({
   const nextId = nextPublishPlatform(activeId, progress)
   const next = platforms.find(({ id }) => id === nextId)
   const summary = `已选 ${tracked.length} 个平台 · 已发 ${sent} 个${changed ? ` · ${changed} 个发出后有改动` : ''}`
-  const saveWarning = SAVE_WARNINGS[draftStatus]
+  const saveWarning = (progressDirty ? PROGRESS_SAVE_WARNINGS : SAVE_WARNINGS)[draftStatus]
+  const unsavedLabel = progressDirty ? '发稿进度未保存' : ''
 
   return (
     <div className="publish-progress" data-publish-progress-open={open ? '' : undefined} onKeyDown={(event) => {
@@ -76,8 +84,9 @@ export function PublishProgressControl({
             {quickActionLabel}
           </button>
         </div>
+        <span className="publish-progress__unsaved" role="status">{unsavedLabel}</span>
         <button ref={trigger} className="publish-progress__trigger" type="button" aria-label="发稿进度"
-          aria-description={[tracked.length ? summary : '', saveWarning].filter(Boolean).join(' ') || undefined}
+          aria-description={[tracked.length ? summary : '', unsavedLabel, saveWarning].filter(Boolean).join(' ') || undefined}
           aria-expanded={open} aria-controls={panelId} title={tracked.length ? summary : '选择本稿要发的平台'}
           onClick={() => setOpen(!open)}>
           发稿进度{tracked.length ? <span className="publish-progress__count">{sent}/{tracked.length}</span> : null}

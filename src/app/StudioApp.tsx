@@ -338,7 +338,7 @@ export function StudioApp({ api }: { readonly api: StudioApi }) {
             {state.report !== null || Object.keys(state.publishProgress).length > 0 ? (
               <PublishProgressControl key={api.activeDraftId ?? 'active'}
                 platforms={api.platforms} activeId={state.platform} progress={state.publishProgress}
-                draftStatus={api.draftStatus} onRetrySave={runSave}
+                draftStatus={api.draftStatus} progressDirty={api.publishProgressDirty} onRetrySave={runSave}
                 markBlockReason={templateTrial ? '先应用或退出试排，再标记正式成稿。' : api.copyBlockReason}
                 onUpdate={(id, status, advance) => {
                   const next = api.updatePublishProgress(id, status, advance)

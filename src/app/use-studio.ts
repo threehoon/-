@@ -79,6 +79,7 @@ export interface StudioApi {
   readonly status: StudioStatus
   readonly draftStatus: DraftStatus
   readonly dirty: boolean
+  readonly publishProgressDirty: boolean
   readonly saveDraft: () => Promise<boolean>
   readonly saveNamePrompt: { readonly value: string } | null
   readonly submitSaveName: (name: string | null) => void
@@ -214,6 +215,8 @@ export function useStudio(ports: StudioPorts): StudioApi {
   const replacingDraft = useRef<Promise<unknown> | null>(null)
   // 最近一次成功写入或打开的稿件；手动保存靠它判断编辑器里还有没有未保存的改动。
   const savedRef = useRef<StudioState>(state)
+  const savingDraft = useRef<Promise<boolean> | null>(null)
+  const [savedPublishProgress, setSavedPublishProgress] = useState(state.publishProgress)
   const [restoringBackup, setRestoringBackup] = useState(false)
   const [changingDraft, setChangingDraft] = useState(false)
   const [saveNamePrompt, setSaveNamePrompt] = useState<{ value: string } | null>(null)
@@ -225,6 +228,7 @@ export function useStudio(ports: StudioPorts): StudioApi {
     const restored = restoreDraft(store.snapshot, stateRef.current, ownedObjectUrls.current)
     setTemplateTrial(null)
     savedRef.current = restored
+    setSavedPublishProgress(restored.publishProgress)
     stateRef.current = restored
     setState(restored)
   }, [])
@@ -232,7 +236,7 @@ export function useStudio(ports: StudioPorts): StudioApi {
     status: draftStatus, dirty, markDirty, save: saveDraftRecord, replace, detach: detachDraft, drafts,
     activeId: activeDraftId, create: createDraftRecord, switchTo: switchDraftRecord, remove: removeDraftRecord,
     refresh: refreshDrafts, rename: renameDraftRecord, togglePin: toggleDraftPinRecord,
-    duplicate: duplicateDraftRecord, currentName: currentDraftName,
+    duplicate: duplicateDraftRecord, currentName: currentDraftName, currentId: currentDraftId,
   } = useDraftPersistence(restore)
   const commit = useCallback((updated: StudioState, previous: StudioState) => {
     if (replacingDraft.current || updated === previous) return
@@ -274,6 +278,7 @@ export function useStudio(ports: StudioPorts): StudioApi {
     setTemplateTrial(null)
     stateRef.current = next
     setState(next)
+    setSavedPublishProgress(next.publishProgress)
     if (saved) {
       savedRef.current = next
       markDirty(false)
@@ -333,29 +338,42 @@ export function useStudio(ports: StudioPorts): StudioApi {
     resolve?.(choice)
   }, [])
 
-  const saveDraft = useCallback(async (): Promise<boolean> => {
-    if (replacingDraft.current) throw new Error('当前稿件正在处理，请稍后再保存。')
-    const snapshot = stateRef.current
-    const captured = captureDraft(snapshot, ownedObjectUrls.current, currentDraftName())
-    if (activeDraftId === null) {
-      const name = await askSaveName(suggestedDraftName(snapshot))
-      if (name === null) return false
-      await createDraftRecord({ ...captured, name })
-    } else {
-      await saveDraftRecord(captured)
-    }
-    savedRef.current = snapshot
-    markDirty(draftDirty(snapshot, stateRef.current))
-    return true
-  }, [activeDraftId, askSaveName, createDraftRecord, currentDraftName, markDirty, saveDraftRecord])
+  const saveDraft = useCallback((): Promise<boolean> => {
+    if (savingDraft.current) return savingDraft.current
+    const saving = (async () => {
+      if (replacingDraft.current) throw new Error('当前稿件正在处理，请稍后再保存。')
+      const snapshot = stateRef.current
+      const captured = captureDraft(snapshot, ownedObjectUrls.current, currentDraftName())
+      if (currentDraftId() === null) {
+        const name = await askSaveName(suggestedDraftName(snapshot))
+        if (name === null) return false
+        if (replacingDraft.current || currentDraftId() !== null || stateRef.current.generation !== snapshot.generation) {
+          throw new Error('命名期间稿件已切换，请重新保存。')
+        }
+        await createDraftRecord({ ...captured, name })
+      } else {
+        await saveDraftRecord(captured)
+      }
+      savedRef.current = snapshot
+      setSavedPublishProgress(snapshot.publishProgress)
+      markDirty(draftDirty(snapshot, stateRef.current))
+      return true
+    })().finally(() => { savingDraft.current = null })
+    savingDraft.current = saving
+    return saving
+  }, [askSaveName, createDraftRecord, currentDraftId, currentDraftName, markDirty, saveDraftRecord])
 
-  // 新建、切稿、复制、导入前先处理未保存的改动；返回 false 表示用户留在原稿。
+  // 保存完成后再判断还有哪些改动需要用户选择，包括写入期间的新增编辑。
   const confirmLeave = useCallback(async (): Promise<boolean> => {
-    if (replacingDraft.current || !draftDirty(savedRef.current, stateRef.current)) return true
-    const choice = await askUnsaved(currentDraftName())
-    if (choice === 'cancel') return false
-    if (choice === 'discard') return true
-    return saveDraft()
+    if (savingDraft.current) await savingDraft.current.catch(() => {})
+    while (!replacingDraft.current) {
+      if (!draftDirty(savedRef.current, stateRef.current)) return true
+      const choice = await askUnsaved(currentDraftName())
+      if (choice === 'cancel') return false
+      if (choice === 'discard') return true
+      if (!(await saveDraft())) return false
+    }
+    return false
   }, [askUnsaved, currentDraftName, saveDraft])
 
   const newDraft = useCallback(async () => {
@@ -405,9 +423,14 @@ export function useStudio(ports: StudioPorts): StudioApi {
   const importBackup = useCallback(async (file: File) => {
     const request = ++backupRequest.current
     const beforeRead = stateRef.current
+    const beforeDraftId = currentDraftId()
     const snapshot = await decodeDraftBackup(file)
+    if (savingDraft.current || unsavedAnswer.current) {
+      throw new Error('当前稿件正在保存或等待命名、确认。请完成后重新恢复。')
+    }
     const previous = stateRef.current
-    if (request !== backupRequest.current || draftChanged(beforeRead, previous) || beforeRead.generation !== previous.generation ||
+    if (request !== backupRequest.current || currentDraftId() !== beforeDraftId ||
+      draftChanged(beforeRead, previous) || beforeRead.generation !== previous.generation ||
       replacingDraft.current || beforeRead.typesetting || previous.typesetting) {
       throw new Error('读取期间稿件已变化或正在排版，请重试。')
     }
@@ -432,7 +455,7 @@ export function useStudio(ports: StudioPorts): StudioApi {
       replacingDraft.current = null
       setRestoringBackup(false)
     }
-  }, [currentDraftName, installDraft, replace])
+  }, [currentDraftId, currentDraftName, installDraft, replace])
 
   useEffect(() => {
     const bound = new Set(Object.values(state.boundAssets))
@@ -903,6 +926,7 @@ export function useStudio(ports: StudioPorts): StudioApi {
     status: selectStatus(state),
     draftStatus,
     dirty,
+    publishProgressDirty: PLATFORMS.some(({ id }) => state.publishProgress[id] !== savedPublishProgress[id]),
     saveDraft,
     saveNamePrompt,
     submitSaveName,

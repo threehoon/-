@@ -71,11 +71,12 @@ async function open(context, { recover = false } = {}) {
   const status = (state) => page.locator(`.draft-status[data-state="${state}"]`)
   const library = page.locator('.topbar').getByRole('button', { name: '草稿箱', exact: true })
   const newDraft = button('新建草稿')
-  // 手动保存：第一次保存会先问名字，直接沿用预填的草稿名。
-  const saveDraft = async () => {
+  // 手动保存：第一次保存可填写草稿名，否则沿用预填名。
+  const saveDraft = async (name) => {
     await page.getByRole('button', { name: '保存草稿', exact: true }).click()
     const naming = page.getByRole('dialog', { name: '保存草稿' })
-    if (await naming.isVisible().catch(() => false)) {
+    if (name !== undefined) await naming.getByRole('textbox', { name: '草稿名' }).fill(name)
+    if (name !== undefined || await naming.isVisible().catch(() => false)) {
       await naming.getByRole('button', { name: '保存', exact: true }).click()
     }
     await page.locator('.draft-status[data-state="saved"]').waitFor()
@@ -352,6 +353,80 @@ async function deleteNonCurrentDraft(context) {
   await checkB(ui)
   await ui.showLibrary()
   await expectRemovedDraft(ui, '旧稿甲', removedId)
+}
+
+async function deleteOtherTabsDefaultKeepsStartupDraft(context) {
+  const ui = await open(context)
+  const retainedId = await createSavedDraft(ui, sourceA)
+  const defaultId = await createSavedDraft(ui, sourceB)
+  await selectDraft(ui, '旧稿甲', sourceA)
+  const other = await open(context)
+  await selectDraft(other, '新稿乙', sourceB)
+  assert.equal((await inspectDraftStore(ui.page, ['library:active']))['library:active'], defaultId)
+
+  const unsaved = `${sourceA}\n\n当前窗口独有且未保存的段落。`
+  await ui.source.fill(unsaved)
+  await deleteViaDialog(ui, '新稿乙')
+  await expectRemovedDraft(ui, '新稿乙', defaultId)
+  await expectSource(ui, unsaved)
+  assert.equal((await inspectDraftStore(ui.page, ['library:active']))['library:active'], retainedId,
+    '删除另一标签打开的默认稿后，新窗口应恢复仍可读的甲稿')
+  await expectSource(await open(context), sourceA)
+}
+
+async function deleteLastUnreadableDraftUnlocksEditor(context) {
+  const ui = await open(context)
+  const id = await createSavedDraft(ui, sourceA)
+  await inspectDraftStore(ui.page, ['library:active'], { corruptActive: true })
+  await ui.page.close()
+  const broken = await open(context, { recover: true })
+  await broken.status('draft-unreadable').waitFor()
+  await deleteViaDialog(broken, '旧稿甲')
+  await expectRemovedDraft(broken, '旧稿甲', id)
+  assert(!Object.hasOwn(await inspectDraftStore(broken.page, ['library:active']), 'library:active'))
+  await expectSource(broken, '', true)
+  assert(await broken.source.isEditable(), '删除最后一个坏稿后应直接进入空白编辑器')
+  await broken.source.fill(sourceB)
+  await broken.saveDraft('删除坏稿后保存的新稿')
+}
+
+async function deleteLastSavedDraftKeepsUnsavedDraft(context) {
+  const ui = await open(context)
+  const retainedTitle = '保留丙稿'
+  const retainedSource = `# ${retainedTitle}\n\n丙稿原有正文。`
+  const retainedId = await createSavedDraft(ui, retainedSource)
+  const removedId = await createSavedDraft(ui, sourceA)
+  const retainedKeys = [retainedId, `summary:${retainedId}`]
+  const retained = await inspectDraftStore(ui.page, retainedKeys)
+
+  await ui.showLibrary()
+  await ui.newDraft.click()
+  await expectSource(ui, '', true)
+  await ui.source.fill(sourceB)
+  await ui.status('unsaved').waitFor()
+  assert.equal((await inspectDraftStore(ui.page, ['library:active']))['library:active'], removedId,
+    '未保存的乙稿不能改动上次保存的甲稿指针')
+
+  await deleteViaDialog(ui, '旧稿甲')
+  await expectStatusText(ui, '已删除「旧稿甲」。')
+  await expectRemovedDraft(ui, '旧稿甲', removedId)
+  assert.equal(await ui.source.inputValue(), sourceB, '删除上次保存的甲稿不能用丙稿替换未保存的乙稿')
+  assert(await ui.status('unsaved').isVisible(), '删除甲稿后乙稿仍应提示未保存')
+  await expectRows(ui, 1, '只删除甲稿，乙稿尚未进入草稿箱')
+  assert.equal(await ui.button(retainedTitle).getAttribute('aria-current'), null, '丙稿不能成为编辑器的当前稿')
+  assert.deepEqual(await inspectDraftStore(ui.page, retainedKeys), retained, '删除甲稿不能改写丙稿正文及摘要')
+  await ui.closeLibrary()
+
+  const savedName = '手动命名的乙稿'
+  await ui.saveDraft(savedName)
+  await ui.page.close()
+  const reopened = await open(context)
+  await expectSource(reopened, sourceB)
+  await reopened.showLibrary()
+  await expectRows(reopened, 2, '重开后仅有原丙稿和手动保存的乙稿')
+  assert.equal(await reopened.button(savedName).getAttribute('aria-current'), 'true')
+  await expectRemovedDraft(reopened, '旧稿甲', removedId)
+  await selectDraft(reopened, retainedTitle, retainedSource)
 }
 
 async function deleteCurrentDraft(context) {
@@ -1034,6 +1109,114 @@ async function refreshedListCannotRenameStaleActiveDraft(context) {
   assert.deepEqual(await inspectDraftStore(writer.page, keys), baseline, '刷新列表不能让旧编辑器覆盖新正文')
 }
 
+function deferNextDraftSave(page) {
+  return page.evaluate(() => {
+    const proto = IDBTransaction.prototype
+    const descriptor = Object.getOwnPropertyDescriptor(proto, 'oncomplete')
+    Object.defineProperty(proto, 'oncomplete', { ...descriptor, set(handler) {
+      if (this.mode !== 'readwrite' || !this.objectStoreNames.contains('drafts')) {
+        descriptor.set.call(this, handler)
+        return
+      }
+      Object.defineProperty(proto, 'oncomplete', descriptor)
+      descriptor.set.call(this, (event) => {
+        window.finishDraftSave = () => handler.call(this, event)
+      })
+    } })
+  })
+}
+
+async function newDraftWaitsForPendingSave(context) {
+  const ui = await open(context)
+  const oldId = await createSavedDraft(ui, sourceA)
+  await deferNextDraftSave(ui.page)
+
+  const alreadyWriting = `${sourceA}\n\n正在保存的内容。`
+  await ui.source.fill(alreadyWriting)
+  await ui.button('保存草稿').click()
+  await ui.page.waitForFunction(() => typeof window.finishDraftSave === 'function')
+  await ui.source.fill(`${alreadyWriting}\n\n保存开始后又改了一段。`)
+  await ui.showLibrary()
+  await ui.newDraft.click()
+  const warning = ui.page.getByRole('dialog', { name: '当前草稿还没保存' })
+  assert(!await warning.isVisible(), '在途保存结算之前不能切离原稿')
+  await ui.page.evaluate(() => window.finishDraftSave())
+  await warning.getByRole('button', { name: '不保存', exact: true }).click()
+  await expectSource(ui, '', true)
+  await ui.source.fill(sourceB)
+  await ui.saveDraft('等待旧稿保存后新建的乙稿')
+
+  const { [oldId]: original, 'library:active': newId } = await inspectDraftStore(ui.page, [oldId, 'library:active'])
+  assert.equal(original.snapshot.state.markdown, alreadyWriting, '显式写入原稿的快照不应被新稿覆盖')
+  assert.notEqual(newId, oldId, '乙稿须写入新的持久化记录')
+  await ui.page.reload()
+  await expectSource(ui, sourceB)
+}
+
+async function editingDuringLeaveSaveRequiresConfirmation(context) {
+  const ui = await open(context)
+  const id = await createSavedDraft(ui, sourceA)
+  const first = `${sourceA}\n\n在离开确认里选择保存的正文。`
+  const latest = `${first}\n\n保存期间继续输入的正文。`
+  await ui.source.fill(first)
+  await ui.showLibrary()
+  await ui.newDraft.click()
+  const warning = ui.page.getByRole('dialog', { name: '当前草稿还没保存' })
+  await deferNextDraftSave(ui.page)
+  await warning.getByRole('button', { name: '保存', exact: true }).click()
+  await ui.page.waitForFunction(() => typeof window.finishDraftSave === 'function')
+  await ui.source.fill(latest)
+  await ui.page.evaluate(() => window.finishDraftSave())
+  await warning.getByRole('button', { name: '取消', exact: true }).click()
+  await expectSource(ui, latest, true)
+  await ui.status('unsaved').waitFor()
+  assert.equal((await inspectDraftStore(ui.page, [id]))[id].snapshot.state.markdown, first)
+  await ui.saveDraft()
+  await ui.page.reload()
+  await expectSource(ui, latest)
+}
+
+async function staleSaveConflictDoesNotBlockNewDraft(context) {
+  const writer = await open(context)
+  const id = await createSavedDraft(writer, sourceA)
+  const stale = await open(context)
+  await expectSource(stale, sourceA)
+
+  const latest = `${sourceA}\n\n另一标签先保存的新版正文。`
+  await writer.source.fill(latest)
+  await writer.saveDraft()
+  const keys = [id, `summary:${id}`]
+  const winner = await inspectDraftStore(writer.page, keys)
+  assert.equal(winner[id].snapshot.state.markdown, latest)
+
+  const rejected = `${sourceA}\n\n旧标签未保存的修改。`
+  await stale.source.fill(rejected)
+  await stale.button('保存草稿').click()
+  await stale.status('conflict').waitFor()
+  await expectSource(stale, rejected)
+  assert.deepEqual(await inspectDraftStore(stale.page, keys), winner, '旧标签仍不能写入同一稿件')
+
+  await stale.showLibrary()
+  await stale.newDraft.click()
+  const unsaved = stale.page.getByRole('dialog', { name: '当前草稿还没保存' })
+  await unsaved.getByRole('button', { name: '不保存', exact: true }).click()
+  await expectSource(stale, '', true)
+  await stale.source.fill(sourceB)
+  await stale.status('unsaved').waitFor()
+  const savedName = '放弃冲突后手动命名的乙稿'
+  await stale.saveDraft(savedName)
+  assert.deepEqual(await inspectDraftStore(stale.page, keys), winner, '另存新稿不能改写甲稿新版或摘要')
+
+  await stale.page.close()
+  await writer.page.close()
+  const reopened = await open(context)
+  await expectSource(reopened, sourceB)
+  await reopened.showLibrary()
+  await expectRows(reopened, 2, '重开后应同时保留甲稿新版和手动保存的乙稿')
+  assert.equal(await reopened.button(savedName).getAttribute('aria-current'), 'true')
+  await selectDraft(reopened, '旧稿甲', latest)
+}
+
 async function staleRenameCannotUnlockPendingImport(context) {
   const stale = await open(context)
   await expectSource(stale, '')
@@ -1417,10 +1600,12 @@ try {
   const only = process.env.CASES?.split(',')
   const cases = [
     conflictingDeleteWithRevisionlessSummary, conflictingDeleteAfterSingleDraftWrite,
-    cancelDraftDeletion, deleteNonCurrentDraft, deleteCurrentDraft, deleteLastLegacyDraft, conflictingDeleteAfterConfirmationOpens,
+    cancelDraftDeletion, deleteNonCurrentDraft, deleteOtherTabsDefaultKeepsStartupDraft, deleteLastSavedDraftKeepsUnsavedDraft,
+    deleteCurrentDraft, deleteLastLegacyDraft, deleteLastUnreadableDraftUnlocksEditor, conflictingDeleteAfterConfirmationOpens,
     lateLegacy, recoverUnreadable, staleImportStaysUnsaved, longDraftTitlesFit,
     renameWithComposition, searchAndRenameDrafts, renameLegacyDraft, conflictingRenameAcrossTabs, refreshedListCannotRenameStaleActiveDraft,
-    staleRenameCannotUnlockPendingImport, revisionlessSummaryKeepsPin, revisionlessCurrentSummaryKeepsPin,
+    newDraftWaitsForPendingSave, editingDuringLeaveSaveRequiresConfirmation, staleSaveConflictDoesNotBlockNewDraft, staleRenameCannotUnlockPendingImport,
+    revisionlessSummaryKeepsPin, revisionlessCurrentSummaryKeepsPin,
     contentSearchAndDuplicate, frontmatterExcerptKeepsThematicBreakText, duplicateEditedDraft,
     duplicateUsesTitleFromSavedSnapshot, duplicateFromStaleList,
   ]

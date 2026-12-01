@@ -107,6 +107,47 @@ try {
   assert(!exported.includes(aiStorageKey) && !exported.includes('fixture-origin-never-sent'))
   assert(exported.includes('腾讯即时修改') && exported.includes('公众号手稿版'))
 
+  const namingRace = await browser.newContext()
+  await namingRace.route('**/*', (route) => new URL(route.request().url()).origin === target.origin ? route.continue() : route.abort())
+  try {
+    const race = await open(namingRace)
+    const localText = '# 正要首次命名的原稿\n\n恢复备份不能抢走这条保存。'
+    await race.source.fill(localText)
+    await race.page.evaluate(() => {
+      const read = Blob.prototype.arrayBuffer
+      Blob.prototype.arrayBuffer = function () {
+        if (!(this instanceof File) || this.name !== 'sample.typeset.json') return read.call(this)
+        Blob.prototype.arrayBuffer = read
+        return new Promise((resolve, reject) => {
+          window.finishBackupRead = () => read.call(this).then(resolve, reject)
+        })
+      }
+    })
+    let confirmed = false
+    race.page.on('dialog', async (dialog) => { confirmed = true; await dialog.accept() })
+    await race.upload(exported)
+    await race.page.waitForFunction(() => typeof window.finishBackupRead === 'function')
+    await race.button('保存草稿').click()
+    const pendingName = race.page.getByRole('dialog', { name: '保存草稿' })
+    await pendingName.getByRole('textbox', { name: '草稿名' }).fill('保留这份原稿')
+    await race.page.evaluate(() => window.finishBackupRead())
+    const result = race.page.locator('.draft-backup-popover__status').filter({ hasText: /已恢复整稿|未恢复：/u })
+    await result.waitFor({ state: 'attached' })
+    assert.equal(confirmed, false, '首次命名尚未完成时不得开始恢复确认或落盘')
+    assert.match(await result.textContent(), /未恢复：.*正在保存或等待命名/u)
+    await pendingName.getByRole('button', { name: '保存', exact: true }).click()
+    await race.page.locator('.draft-status[data-state="saved"]').waitFor()
+    await race.page.reload()
+    await race.page.locator('.workspace[aria-busy="false"]').waitFor()
+    assert.equal(await race.source.inputValue(), localText, '重新打开的内容必须是用户主动命名保存的原稿')
+    await race.button('草稿箱').click()
+    assert.equal(await race.button('保留这份原稿').getAttribute('aria-current'), 'true')
+    assert.equal(await race.page.getByRole('list', { name: '已保存的草稿' }).getByRole('listitem').count(), 1,
+      '抢占失败的恢复不得偷偷新增备份记录')
+  } finally {
+    await namingRace.close()
+  }
+
   const b = await open(destination)
   await b.page.evaluate(([key, value]) => localStorage.setItem(key, value), [aiStorageKey, destinationSettings])
   await b.source.fill('# 不得误覆盖\n\n这是原有草稿。')
