@@ -1,6 +1,6 @@
 import { useId, useRef, useState } from 'react'
 import { Icon } from '@/components/Icon'
-import { DRAFT_NAME_MAX, normalizeDraftName, type DraftSummary } from './draft-store'
+import { DRAFT_NAME_MAX, DraftActionCancelled, normalizeDraftName, type DraftSummary } from './draft-store'
 import { groupDrafts, orderDrafts } from './draft-library-order'
 import { reasonOf } from './text'
 
@@ -37,6 +37,8 @@ export function DraftLibraryControl({
   const renameInput = useRef<HTMLInputElement>(null)
   const composingName = useRef(false)
   const opening = useRef(false)
+  // 保存确认弹窗会把浮层关掉；从浮层发起的操作结束后按需把浮层放回来，并保留状态行提示。
+  const reopening = useRef(false)
   const openingView = useRef<'all' | 'pinned'>('all')
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
@@ -60,12 +62,32 @@ export function DraftLibraryControl({
   async function runDraftAction(operation: () => Promise<void>, afterSuccess: () => void, afterFailure?: () => void) {
     if (opening.current || busy) return
     opening.current = true
+    const wasOpen = panel.current?.matches(':popover-open') ?? false
+    const restorePanel = () => {
+      if (!wasOpen) return
+      window.requestAnimationFrame(() => {
+        const node = panel.current
+        if (!node) return
+        if (node.matches(':popover-open')) {
+          reopening.current = false
+          return
+        }
+        reopening.current = true
+        node.showPopover()
+      })
+    }
     setError('')
     setNotice('')
     try {
       await operation()
       afterSuccess()
     } catch (error) {
+      // 用户在上一步选了「取消」或保存确认没能完成：不弹额外错误，草稿箱保持打开。
+      if (error instanceof DraftActionCancelled) {
+        restorePanel()
+        return
+      }
+      restorePanel()
       setError(reasonOf(error))
       afterFailure?.()
     } finally {
@@ -253,6 +275,11 @@ export function DraftLibraryControl({
             setRenaming(null)
             return
           }
+          // 被确认弹窗关掉后由 restorePanel 重新打开：保留当前视图、搜索词和状态行。
+          if (reopening.current) {
+            reopening.current = false
+            return
+          }
           setView(openingView.current)
           setError('')
           setNotice('')
@@ -273,7 +300,7 @@ export function DraftLibraryControl({
             <button type="button" className="btn btn--secondary btn--small" disabled={busy} onClick={() => { void openDraft(onCreate) }}>新建草稿</button>
           </div>
         </div>
-        <p>自动保存在此浏览器。换浏览器或网址时，请先导出需要的整稿。</p>
+        <p>草稿保存在此浏览器，点「保存草稿」并命名后才会出现在这里。换浏览器或网址时，请先导出需要的整稿。</p>
         {view === 'pinned' && pinCount === 0 ? (
           <p className="draft-library-popover__empty">还没有特别保存的草稿。在草稿行点星标就能加入。</p>
         ) : ordered.length === 0 ? <p className="draft-library-popover__empty">还没有保存的草稿。</p> : (

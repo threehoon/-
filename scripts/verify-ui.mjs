@@ -79,6 +79,21 @@ async function verifyWorkbench() {
     await page.screenshot({ path: join(out, `${name}.png`), timeout: 15000 })
   }
   const waitTypeset = () => page.locator('.status-chip[data-state="typeset"]').waitFor()
+  // 手动保存：跨刷新保留稿件前要显式保存；第一次保存先命名，沿用预填的名字。
+  const saveDraft = async () => {
+    await page.getByRole('button', { name: '保存草稿', exact: true }).click()
+    const naming = page.getByRole('dialog', { name: '保存草稿' })
+    if (await naming.waitFor({ timeout: 1200 }).then(() => true).catch(() => false)) {
+      await naming.getByRole('button', { name: '保存', exact: true }).click()
+    }
+    await page.locator('.draft-status[data-state="saved"]').waitFor()
+  }
+  const dismissUnsaved = async () => {
+    const prompt = page.getByRole('dialog', { name: '当前草稿还没保存' })
+    if (await prompt.waitFor({ timeout: 1500 }).then(() => true).catch(() => false)) {
+      await prompt.getByRole('button', { name: '不保存', exact: true }).click()
+    }
+  }
 
   await page.goto(target.href)
   await page.locator('.workspace[aria-busy="false"]').waitFor()
@@ -115,10 +130,10 @@ async function verifyWorkbench() {
   assert.equal(await source.inputValue(), markdown, '空文件不能覆盖已导入稿件')
   await page.getByRole('button', { name: '关闭导入提示' }).click()
 
-  await page.locator('.draft-status[data-state="saved"]').waitFor()
+  await saveDraft()
   await page.reload()
   await page.locator('.draft-status[data-state="saved"]').waitFor()
-  assert.equal(await source.inputValue(), markdown, '刷新应保留刚导入的源稿')
+  assert.equal(await source.inputValue(), markdown, '刷新应保留刚保存的源稿')
   await resetWorkbench(page)
   await page.evaluate(() => {
     const read = File.prototype.arrayBuffer
@@ -139,8 +154,10 @@ async function verifyWorkbench() {
   page.on('dialog', onImportDialog)
   try {
     await importMarkdown('复杂样稿.md', Buffer.from(markdown))
+    // 当前编辑器有未保存的改动：由页面内弹窗确认替换，不再用 window.confirm。
+    await dismissUnsaved()
     await page.getByText(/已导入 复杂样稿/).waitFor()
-    assert.deepEqual(importDialogs, [], '导入新文件不再要求确认替换旧稿')
+    assert.deepEqual(importDialogs, [], '导入新文件不再要求 window.confirm 确认替换旧稿')
   } finally {
     page.off('dialog', onImportDialog)
   }
@@ -261,7 +278,7 @@ async function verifyWorkbench() {
   await page.waitForFunction(() => typeof window.finishCopy === 'function')
   await page.getByRole('button', { name: /取消配对/u }).click()
   await page.locator('.status-chip[data-state="stale"]').waitFor()
-  await page.getByText('结果已过期，请重新排版', { exact: true }).waitFor()
+  await page.locator('.publish-review__status').filter({ hasText: '结果已过期，请重新排版' }).waitFor()
   assert(await page.getByRole('button', { name: '一键检测', exact: true }).isDisabled())
   await page.evaluate(() => window.finishCopy())
   assert(await copyBody.isDisabled())

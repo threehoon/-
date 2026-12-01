@@ -71,14 +71,28 @@ async function open(context, { recover = false } = {}) {
   const status = (state) => page.locator(`.draft-status[data-state="${state}"]`)
   const library = page.locator('.topbar').getByRole('button', { name: '草稿箱', exact: true })
   const newDraft = button('新建草稿')
+  // 手动保存：第一次保存会先问名字，直接沿用预填的草稿名。
+  const saveDraft = async () => {
+    await page.getByRole('button', { name: '保存草稿', exact: true }).click()
+    const naming = page.getByRole('dialog', { name: '保存草稿' })
+    if (await naming.isVisible().catch(() => false)) {
+      await naming.getByRole('button', { name: '保存', exact: true }).click()
+    }
+    await page.locator('.draft-status[data-state="saved"]').waitFor()
+  }
   return {
-    page, button, status, newDraft,
+    page, button, status, newDraft, saveDraft,
     source: page.getByRole('textbox', { name: 'Markdown 源稿' }),
     title: page.getByRole('textbox', { name: '当前平台标题' }),
     article: page.locator('#platform-article'),
     headline: page.locator('.preview-canvas .article-title'),
     showLibrary: async () => {
-      if (!(await newDraft.isVisible())) await library.click()
+      const isOpen = () => page.evaluate(() => document.querySelector('.draft-library-popover')?.matches(':popover-open') ?? false)
+      for (let attempt = 0; attempt < 4 && !(await isOpen()); ++attempt) {
+        await library.click()
+        await page.waitForTimeout(60)
+      }
+      await page.waitForFunction(() => document.querySelector('.draft-library-popover')?.matches(':popover-open'))
       await newDraft.waitFor()
     },
     closeLibrary: async () => {
@@ -148,6 +162,8 @@ async function lateLegacy(context) {
   const ui = await open(context)
   await ui.showLibrary()
   await ui.newDraft.click()
+  // 手动保存模式下新稿要先保存成记录，才有点开着的「当前稿」。
+  await ui.saveDraft()
   await ui.closeLibrary()
   await writeLegacy(ui.page)
   await ui.showLibrary()
@@ -189,6 +205,8 @@ async function recoverUnreadable(context) {
   await ui.showLibrary()
   await ui.newDraft.click()
   await expectSource(ui, '', true)
+  // 手动保存模式下，空白新稿要先保存成一条记录，才能验证「这条记录损坏」。
+  await ui.saveDraft()
   const { 'library:active': corruptId } = await inspectDraftStore(ui.page, ['library:active'], { corruptActive: true })
   await ui.page.close()
   const recovering = await open(context, { recover: true })
@@ -206,19 +224,34 @@ async function recoverUnreadable(context) {
   await expectSource(recovering, sourceA)
 }
 
-async function conflictingEmptyImport(context) {
+// 手动保存：导入只把内容放进编辑器，不写草稿箱；保存时另建一条草稿，不覆盖已有稿件。
+async function staleImportStaysUnsaved(context) {
   const first = await open(context)
   const stale = await open(context)
   await first.source.fill(sourceA)
+  await first.button('保存草稿').click()
+  const naming = first.page.getByRole('dialog', { name: '保存草稿' })
+  await naming.getByRole('textbox', { name: '草稿名' }).fill('甲稿')
+  await naming.getByRole('button', { name: '保存', exact: true }).click()
   await first.status('saved').waitFor()
+
   await stale.page.locator('.panel--source input[accept^=".md,"]').setInputFiles({
     name: 'draft-b.md', mimeType: 'text/markdown', buffer: Buffer.from(sourceB),
   })
-  await stale.status('conflict').waitFor()
-  assert.equal(await stale.source.inputValue(), '', 'CAS 失败不能把新稿装进编辑区')
-  assert.match(await stale.page.locator('.import-notice[data-tone="failure"]').innerText(), /另一标签页/u)
-  const reopened = await open(context)
-  await expectSource(reopened, sourceA)
+  await expectSource(stale, sourceB)
+  assert.equal(await stale.page.locator('.draft-status[data-state="saved"]').count(), 0, '导入的新稿在保存前不写入草稿箱')
+
+  await stale.button('保存草稿').click()
+  const staleNaming = stale.page.getByRole('dialog', { name: '保存草稿' })
+  await staleNaming.waitFor()
+  await staleNaming.getByRole('button', { name: '保存', exact: true }).click()
+  await stale.status('saved').waitFor()
+
+  await stale.showLibrary()
+  const names = await stale.page.locator('.draft-library-popover__title').allInnerTexts()
+  assert.deepEqual([...names].sort(), ['新稿乙', '甲稿'].sort(), '导入后保存应另建草稿，不覆盖甲稿')
+  await stale.button('甲稿').click()
+  await expectSource(stale, sourceA, true)
 }
 
 async function deleteViaDialog(ui, title, { accept = true, beforeConfirm } = {}) {
@@ -271,7 +304,7 @@ async function createSavedDraft(ui, markdown) {
   await ui.newDraft.click()
   await expectSource(ui, '', true)
   await ui.source.fill(markdown)
-  await ui.status('saved').waitFor()
+  await ui.saveDraft()
   const { 'library:active': id } = await inspectDraftStore(ui.page, ['library:active'])
   assert.match(id, /^draft:[a-f0-9]{32}$/u, '测试样稿必须由草稿箱新建并保存')
   return id
@@ -299,7 +332,7 @@ async function deleteNonCurrentDraft(context) {
   const retainedId = await createSavedDraft(ui, sourceB)
   await ui.button('一键排版').click()
   await checkB(ui)
-  await ui.status('saved').waitFor()
+  await ui.saveDraft()
   const retainedKeys = ['library:active', retainedId, `summary:${retainedId}`]
   const retained = await inspectDraftStore(ui.page, retainedKeys)
 
@@ -311,6 +344,7 @@ async function deleteNonCurrentDraft(context) {
 
   const staleEdit = '# 旧标签尝试写回\n\n本地尚未保存的段落。'
   await stale.source.fill(staleEdit)
+  await stale.button('保存草稿').click()
   await stale.status('conflict').waitFor()
   await expectSource(stale, staleEdit)
   await expectRemovedDraft(ui, '旧稿甲', removedId)
@@ -361,6 +395,7 @@ async function deleteLastLegacyDraft(context) {
 
   const staleEdit = '# 旧单稿标签尝试写回\n\n此内容不得恢复已删除的旧稿。'
   await stale.source.fill(staleEdit)
+  await stale.button('保存草稿').click()
   await stale.status('conflict').waitFor()
   await expectSource(stale, staleEdit)
   await expectRemovedDraft(ui, '旧稿甲', 'current')
@@ -372,7 +407,7 @@ async function deleteLastLegacyDraft(context) {
   await expectRemovedDraft(ui, '旧稿甲', 'current')
   await ui.closeLibrary()
   await ui.source.fill(sourceB)
-  await ui.status('saved').waitFor()
+  await ui.saveDraft()
   await ui.page.reload()
   await expectSource(ui, sourceB)
 }
@@ -410,6 +445,7 @@ async function conflictingDeleteAfterConfirmationOpens(context) {
 
   await deleteViaDialog(deleting, '旧稿甲', { beforeConfirm: async () => {
     await writer.source.fill(winner)
+    await writer.button('保存草稿').click()
     await writer.status('saved').waitFor()
     savedDuringConfirm = await inspectDraftStore(writer.page, keys)
     assert.equal(savedDuringConfirm[id].snapshot.state.markdown, winner)
@@ -529,6 +565,7 @@ async function conflictingDeleteAfterSingleDraftWrite(context) {
   await expectRemovedDraft(ui, latestTitle, id)
 }
 
+// 长标题不再撑高草稿行：单行省略，行高一致，动作仍完整在面板内。
 async function longDraftTitlesFit(context) {
   const ui = await open(context)
   const titles = [
@@ -542,7 +579,7 @@ async function longDraftTitlesFit(context) {
       await expectSource(ui, '', true)
     }
     await ui.source.fill(`# ${title}\n\n本地布局验收样稿。`)
-    await ui.status('saved').waitFor()
+    await ui.saveDraft()
   }
 
   const panel = ui.page.getByRole('region', { name: '本地草稿箱' })
@@ -554,22 +591,40 @@ async function longDraftTitlesFit(context) {
     const layout = await list.evaluate((element) => {
       const box = (node) => node.getBoundingClientRect()
       const viewportRight = box(element).left + element.clientLeft + element.clientWidth
-      const rows = [...element.querySelectorAll('li button:has(.draft-library-popover__title)')].map((row) => {
-        const [title, meta] = row.children
-        const visibleText = (node) => node.scrollWidth <= node.clientWidth + 1 && node.scrollHeight <= node.clientHeight + 1
+      const rows = [...element.querySelectorAll('li.draft-library-popover__row')].map((row) => {
+        const open = row.querySelector('.draft-library-popover__open')
+        const title = row.querySelector('.draft-library-popover__title')
+        const meta = row.querySelector('.draft-library-popover__meta')
+        const actions = row.querySelector('.draft-library-popover__actions')
+        const style = getComputedStyle(title)
         return {
           rowInside: box(row).left >= box(element).left && box(row).right <= viewportRight + 1,
-          titleVisible: visibleText(title),
-          metaVisible: Boolean(meta) && visibleText(meta) && box(meta).right <= box(row).right && box(title).right <= box(meta).left,
+          singleLine: style.whiteSpace === 'nowrap' && style.textOverflow === 'ellipsis' && box(title).height <= 24,
+          titleInside: box(title).right <= box(open).right + 1,
+          metaVisible: Boolean(meta) && box(meta).right <= box(open).right + 1,
+          actionsInside: box(actions).right <= box(row).right + 1,
+          rowHeight: Math.round(box(row).height),
         }
       })
       const popover = box(element.closest('section'))
-      return { panelInside: popover.left >= 0 && popover.right <= innerWidth, scrollWidth: element.scrollWidth, clientWidth: element.clientWidth, rows }
+      return {
+        panelInside: popover.left >= 0 && popover.right <= innerWidth,
+        scrollWidth: element.scrollWidth,
+        clientWidth: element.clientWidth,
+        rows,
+      }
     })
     assert(layout.panelInside, `${width}px: 草稿箱必须位于窗口内`)
     assert.equal(layout.scrollWidth, layout.clientWidth, `${width}px: 列表不得横向溢出`)
     assert.equal(layout.rows.length, titles.length)
-    for (const row of layout.rows) assert.deepEqual(row, { rowInside: true, titleVisible: true, metaVisible: true }, `${width}px: 标题、边框和右侧状态必须显示完整`)
+    assert.equal(new Set(layout.rows.map(({ rowHeight }) => rowHeight)).size, 1, `${width}px: 长标题不能撑高草稿行`)
+    for (const row of layout.rows) {
+      assert(row.rowInside, `${width}px: 草稿行必须完整在列表内`)
+      assert(row.singleLine, `${width}px: 长标题必须单行省略`)
+      assert(row.titleInside && row.metaVisible, `${width}px: 标题与状态不能溢出按钮`)
+      assert(row.actionsInside, `${width}px: 操作按钮不能溢出`)
+      assert(row.rowHeight <= 64, `${width}px: 单行省略后行高应保持紧凑`)
+    }
     const current = list.getByRole('button', { name: titles[1], exact: true })
     const currentBadge = current.locator('.draft-library-popover__meta')
     assert.equal(await current.getAttribute('aria-current'), 'true')
@@ -826,7 +881,7 @@ async function duplicateEditedDraft(context) {
   await ui.page.keyboard.insertText('手改只留在甲稿。')
   await ui.button('完成编辑').click()
   await ui.button('标记已发（当前平台）').click()
-  await ui.status('saved').waitFor()
+  await ui.saveDraft()
 
   const longName = '长'.repeat(100)
   const copyName = `${'长'.repeat(97)} 副本`
@@ -862,7 +917,7 @@ async function duplicateEditedDraft(context) {
   await ui.button('标记已发（当前平台）').waitFor()
   const copySource = `${sourceA}\n\n仅副本新增一段。`
   await ui.source.fill(copySource)
-  await ui.status('saved').waitFor()
+  await ui.saveDraft()
   await selectDraft(ui, longName, sourceA)
   await checkA(ui)
   assert.equal(await ui.source.isEditable(), false, '原稿仍保持只读')
@@ -870,25 +925,25 @@ async function duplicateEditedDraft(context) {
   await selectDraft(ui, copyName, copySource)
 }
 
+// 副本取草稿箱里已保存的快照；编辑器里没保存的改动不能混进副本。
 async function duplicateUsesTitleFromSavedSnapshot(context) {
   const ui = await open(context)
   const id = await createSavedDraft(ui, '# 旧标题\n\n旧正文。')
+  await ui.source.fill('# 新标题\n\n刚输入的新正文。')
   await ui.showLibrary()
   await ui.button('复制草稿：旧标题').waitFor()
-  const markdown = '# 新标题\n\n刚输入的新正文。'
-  await ui.page.evaluate((text) => {
-    // 在同一个事件循环内先启动自动保存，再从还没有更新标题的列表点复制。
-    const source = document.querySelector('#source-markdown')
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(source, text)
-    source.dispatchEvent(new Event('input', { bubbles: true }))
-    document.querySelector('.draft-library-popover__duplicate[aria-label="复制草稿：旧标题"]').click()
-  }, markdown)
-  await ui.newDraft.waitFor({ state: 'hidden' })
+  await ui.button('复制草稿：旧标题').click()
+  const unsaved = ui.page.getByRole('dialog', { name: '当前草稿还没保存' })
+  await unsaved.waitFor()
+  await unsaved.getByRole('button', { name: '不保存', exact: true }).click()
+  // 复制完成后编辑器换成副本内容，再读当前稿指针。
+  await expectSource(ui, '# 旧标题\n\n旧正文。')
   const { 'library:active': copyId } = await inspectDraftStore(ui.page, ['library:active'])
   const records = await inspectDraftStore(ui.page, [id, copyId])
   assert.notEqual(copyId, id)
-  assert.equal(records[copyId].snapshot.state.markdown, markdown)
-  assert.equal(records[copyId].snapshot.name, '新标题 副本', '副本名和正文必须来自同一份已保存的快照')
+  assert.equal(records[copyId].snapshot.state.markdown, '# 旧标题\n\n旧正文。', '副本必须取已保存的快照，不能带入未保存的编辑')
+  assert.equal(records[copyId].snapshot.name, '旧标题 副本', '副本名和正文必须来自同一份已保存的快照')
+  await expectSource(ui, '# 旧标题\n\n旧正文。')
 }
 
 async function duplicateFromStaleList(context) {
@@ -904,6 +959,7 @@ async function duplicateFromStaleList(context) {
 
   const newest = `${sourceA}\n\n另一标签追加的正文。`
   await writer.source.fill(newest)
+  await writer.button('保存草稿').click()
   await writer.status('saved').waitFor()
   await duplicate.click()
   await expectStatusText(reader, '这份草稿刚被另一标签页更新，复制未执行。请刷新后重试。')
@@ -959,6 +1015,7 @@ async function refreshedListCannotRenameStaleActiveDraft(context) {
   const writer = await open(context)
   const latest = `${sourceA}\n\n另一标签已保存的新正文。`
   await writer.source.fill(latest)
+  await writer.button('保存草稿').click()
   await writer.status('saved').waitFor()
   const keys = [id, `summary:${id}`]
   const baseline = await inspectDraftStore(writer.page, keys)
@@ -972,6 +1029,7 @@ async function refreshedListCannotRenameStaleActiveDraft(context) {
   await stale.page.locator('.draft-library-popover__status').filter({ hasText: '重命名未执行' }).waitFor()
   await stale.closeLibrary()
   await stale.source.fill(`${sourceA}\n\n陈旧标签继续编辑。`)
+  await stale.button('保存草稿').click()
   await stale.status('conflict').waitFor()
   assert.deepEqual(await inspectDraftStore(writer.page, keys), baseline, '刷新列表不能让旧编辑器覆盖新正文')
 }
@@ -998,14 +1056,19 @@ async function staleRenameCannotUnlockPendingImport(context) {
   assert.match(saved.current.snapshot.state.boundAssets['images/a.png'], /^blob:/u)
 
   await stale.showLibrary()
-  const { input } = await startRename(stale, '旧稿甲')
+  const { form, input } = await startRename(stale, '旧稿甲')
   await input.fill('陈旧导入前改名')
-  await input.press('Enter')
-  await stale.page.locator('.draft-library-popover__status').filter({ hasText: '重命名未执行' }).waitFor()
+  await form.getByRole('button', { name: '保存', exact: true }).click()
+  await expectStatusText(stale, '已重命名为「陈旧导入前改名」。')
   await stale.closeLibrary()
   await stale.page.evaluate(() => window.finishDraftTestRead())
-  await stale.status('conflict').waitFor()
-  assert.deepEqual(await inspectDraftStore(writer, keys), saved, '旧标签改名和异步导入都不能覆盖新正文或图片')
+  // 导入只改编辑器：别的标签改过草稿也不影响这次导入，更不会写回草稿箱。
+  await expectSource(stale, sourceB)
+  assert.equal(await stale.page.locator('.draft-status[data-state="saved"]').count(), 0, '导入内容在保存前不写盘')
+  const after = await inspectDraftStore(writer, keys)
+  assert.equal(after.current.snapshot.name, '陈旧导入前改名', '旧标签改名照常写入')
+  assert.equal(after.current.snapshot.state.markdown, sourceA, '改名与异步导入都不能覆盖别处写入的正文')
+  assert.match(after.current.snapshot.state.boundAssets['images/a.png'], /^blob:/u)
   const reopened = await open(context)
   await expectSource(reopened, sourceA)
   await reopened.button('一键排版').click()
@@ -1133,7 +1196,7 @@ async function pinnedDraftLifecycle(ui) {
   const plainTwo = '普通样稿二'
   const plainThree = '普通样稿三'
   const pinnedOriginal = `# ${pinnedTitle}\n\n置顶样稿的正文。`
-  const pinnedEdited = `${pinnedOriginal}\n\n自动保存追加的段落。`
+  const pinnedEdited = `${pinnedOriginal}\n\n手动保存追加的段落。`
   const twoOriginal = `# ${plainTwo}\n\n普通样稿二的正文。`
   const threeOriginal = `# ${plainThree}\n\n普通样稿三的正文。`
 
@@ -1186,16 +1249,16 @@ async function pinnedDraftLifecycle(ui) {
   assert.deepEqual(onlyThese(await draftOrder(ui), mine), [pinnedId, threeId, twoId], '查看全部草稿必须恢复完整列表')
   await ui.closeLibrary()
 
-  // 编辑置顶稿正文并等待自动保存，标记不能丢。
+  // 编辑置顶稿正文并手动保存，标记不能丢。
   await ui.source.fill(pinnedEdited)
-  await ui.status('saved').waitFor()
+  await ui.saveDraft()
   const savedEdit = (await inspectDraftStore(ui.page, [pinnedId]))[pinnedId]
-  assert.equal(savedEdit.snapshot.state.markdown, pinnedEdited, '编辑置顶稿后必须完成自动保存')
+  assert.equal(savedEdit.snapshot.state.markdown, pinnedEdited, '编辑置顶稿后必须完成手动保存')
   await expectTriggerPinned(ui, true)
   await ui.showLibrary()
   await expectPin(ui, { id: pinnedId, title: pinnedTitle, pinned: true })
   await expectPinnedSection(ui, true)
-  assert.equal((await draftOrder(ui))[0], pinnedId, '自动保存后置顶草稿仍排在最前')
+  assert.equal((await draftOrder(ui))[0], pinnedId, '保存后置顶草稿仍排在最前')
 
   // 重命名后标记仍在，可访问名跟随新标题。
   await startRename(ui, pinnedTitle).then(async ({ form, input }) => {
@@ -1212,7 +1275,7 @@ async function pinnedDraftLifecycle(ui) {
   await selectDraft(ui, plainTwo, twoOriginal)
   const twoEdited = `# ${plainTwo}\n\n普通样稿二稍后保存的正文。`
   await ui.source.fill(twoEdited)
-  await ui.status('saved').waitFor()
+  await ui.saveDraft()
   await expectTriggerPinned(ui, false)
   await ui.showLibrary()
   assert.deepEqual(onlyThese(await draftOrder(ui), mine), [pinnedId, twoId, threeId], '更晚保存的普通稿不能越过置顶稿')
@@ -1338,7 +1401,7 @@ async function revisionlessSummaryKeepsPin(context, draftId) {
 
   const updated = `${revisionlessSource}\n\n刷新后保存了这段文字。`
   await ui.source.fill(updated)
-  await ui.status('saved').waitFor()
+  await ui.saveDraft()
   await ui.showLibrary()
   await searchDrafts(ui, '刷新后保存了这段文字')
   await expectRows(ui, 1, '旧稿正常保存后可以按正文搜索')
@@ -1351,16 +1414,18 @@ async function revisionlessCurrentSummaryKeepsPin(context) {
 
 try {
   const failures = []
+  const only = process.env.CASES?.split(',')
   const cases = [
     conflictingDeleteWithRevisionlessSummary, conflictingDeleteAfterSingleDraftWrite,
     cancelDraftDeletion, deleteNonCurrentDraft, deleteCurrentDraft, deleteLastLegacyDraft, conflictingDeleteAfterConfirmationOpens,
-    lateLegacy, recoverUnreadable, conflictingEmptyImport, longDraftTitlesFit,
+    lateLegacy, recoverUnreadable, staleImportStaysUnsaved, longDraftTitlesFit,
     renameWithComposition, searchAndRenameDrafts, renameLegacyDraft, conflictingRenameAcrossTabs, refreshedListCannotRenameStaleActiveDraft,
     staleRenameCannotUnlockPendingImport, revisionlessSummaryKeepsPin, revisionlessCurrentSummaryKeepsPin,
     contentSearchAndDuplicate, frontmatterExcerptKeepsThematicBreakText, duplicateEditedDraft,
     duplicateUsesTitleFromSavedSnapshot, duplicateFromStaleList,
   ]
   for (const run of cases) {
+    if (only && !only.includes(run.name)) continue
     try {
       await withContext(run)
       console.log(`PASS: ${run.name}`)
@@ -1368,6 +1433,12 @@ try {
       failures.push(error)
       console.error(`FAIL: ${run.name}: ${error.stack ?? error.message}`)
     }
+  }
+  if (only) {
+    assert.equal(failures.length, 0, '草稿箱回归用例失败')
+    console.log('选定用例通过')
+    await browser.close()
+    process.exit(0)
   }
   assert.equal(failures.length, 0, '草稿箱回归用例失败')
   const context = await newContext()
@@ -1384,8 +1455,8 @@ try {
   assert.equal(await ui.article.count(), 0, '新建不能沿用甲稿成稿')
   await ui.page.close()
   ui = await open(context)
-  await expectSource(ui, '')
-  await selectDraft(ui, draftA, sourceA)
+  // 未保存的新稿不改变当前稿指针：重开仍停在旧稿甲。
+  await expectSource(ui, sourceA)
 
   await ui.button('一键排版').click()
   await ui.article.getByAltText('甲稿本地图').evaluate((img) => img.decode())
@@ -1400,16 +1471,19 @@ try {
   })
   await ui.page.keyboard.insertText('手改只留在甲稿。')
   await ui.button('完成编辑').click()
-  await ui.status('saved').waitFor()
+  await ui.saveDraft()
   const oldUrl = await checkA(ui)
 
-  await selectDraft(ui, '未命名草稿', '')
+  await ui.showLibrary()
+  await ui.newDraft.click()
+  await expectSource(ui, '', true)
   const [chooser] = await Promise.all([ui.page.waitForEvent('filechooser'), ui.button('导入 .md').click()])
   await chooser.setFiles({ name: 'draft-b.md', mimeType: 'text/markdown', buffer: Buffer.from(sourceB) })
   await expectSource(ui, sourceB)
   await ui.button('一键排版').click()
   await checkB(ui)
-  await ui.status('saved').waitFor()
+  // 导入后第一次保存：命名框沿用源稿标题「新稿乙」。
+  await ui.saveDraft()
 
   await selectDraft(ui, draftA, sourceA)
   await checkA(ui)
@@ -1434,14 +1508,19 @@ try {
   const winner = '先保存的甲稿标题'
   await ui.button('编辑正文').click()
   await ui.title.fill(winner)
+  await ui.page.keyboard.press('ControlOrMeta+s')
   await ui.status('saved').waitFor()
   await stale.button('编辑正文').click()
   const rejected = '旧标签未保存标题'
   await stale.title.fill(rejected)
+  await stale.page.keyboard.press('ControlOrMeta+s')
   await stale.status('conflict').waitFor()
   assert.equal(await stale.title.inputValue(), rejected, '冲突不能抹掉当前标签的手改')
   await stale.showLibrary()
   await stale.button(draftB).click()
+  // 有未保存改动时先问是否保存；保存会撞上冲突，切稿被拒绝。
+  const staleUnsaved = stale.page.getByRole('dialog', { name: '当前草稿还没保存' })
+  await staleUnsaved.getByRole('button', { name: '保存', exact: true }).click()
   await stale.page.locator('.draft-library-popover').getByRole('status').filter({ hasText: '另一标签页已更新这篇稿件' }).waitFor()
   await expectSource(stale, sourceA, true)
   assert.equal(await stale.title.inputValue(), rejected, '已有未保存冲突时不可切走')

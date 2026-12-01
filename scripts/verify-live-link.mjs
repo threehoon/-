@@ -26,6 +26,15 @@ try {
   const previewTitle = page.locator('.article-title')
   const dialog = page.getByRole('dialog', { name: '实时联动' })
   const edit = () => button('编辑正文').click()
+  // 手动保存：草稿只在保存后跨刷新保留；第一次保存先命名，直接沿用预填名。
+  const saveDraft = async () => {
+    await page.keyboard.press('ControlOrMeta+s')
+    const naming = page.getByRole('dialog', { name: '保存草稿' })
+    if (await naming.waitFor({ timeout: 1200 }).then(() => true).catch(() => false)) {
+      await naming.getByRole('button', { name: '保存', exact: true }).click()
+    }
+    await page.locator('.draft-status[data-state="saved"]').waitFor()
+  }
   const start = button('开始联动', dialog)
   const shot = async (name) => {
     await mkdir(out, { recursive: true })
@@ -229,7 +238,7 @@ try {
   await tab('zhihu').click()
   await edit()
   await title.fill('停止后只改知乎')
-  await page.locator('.draft-status[data-state="saved"]').waitFor()
+  await saveDraft()
   await page.reload()
   await page.locator('.workspace[aria-busy="false"]').waitFor()
   assert.equal(await source.inputValue(), markdown)
@@ -266,7 +275,7 @@ try {
   await tab('sohu').click()
   assert.notEqual(await previewTitle.textContent(), lastSohuTitle, '确认开启联动后先同步已有标题')
   assert.doesNotMatch(await article.textContent(), /补改。/u)
-  await page.locator('.draft-status[data-state="saved"]').waitFor()
+  await saveDraft()
   await page.reload()
   await page.locator('.workspace[aria-busy="false"]').waitFor()
   await button('实时联动').waitFor()

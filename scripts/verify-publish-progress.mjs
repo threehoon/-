@@ -132,6 +132,16 @@ try {
     await newDraft.waitFor({ state: 'hidden' })
     await assertSource(markdown)
   }
+  // 手动保存：进度随草稿写入本机；第一次保存要先命名。
+  const saveDraft = async (name = '发稿进度验收乙') => {
+    await button('保存草稿').click()
+    const dialog = page.getByRole('dialog', { name: '保存草稿' })
+    if (await dialog.isVisible().catch(() => false)) {
+      await dialog.getByRole('textbox', { name: '草稿名' }).fill(name)
+      await dialog.getByRole('button', { name: '保存', exact: true }).click()
+    }
+    await saved.waitFor()
+  }
 
   await page.goto(target.href)
   await ready.waitFor()
@@ -210,7 +220,7 @@ try {
   await closeProgress()
   const progressA = { ...changed, 知乎: 'pending' }
   await assertProgress(progressA, '甲稿应同时保留待发、已发和有改动')
-  await saved.waitFor()
+  await saveDraft(titleA)
 
   await page.reload()
   await assertSource(markdownA)
@@ -234,7 +244,7 @@ try {
   const progressB = { 搜狐: 'sent' }
   await assertProgress(progressB, '乙稿只记录自己的搜狐进度')
   await closeProgress()
-  await saved.waitFor()
+  await saveDraft(titleB)
 
   await switchDraft(titleA, markdownA)
   await assertProgress(progressA, '切回甲稿恢复原进度，与乙稿隔离')
@@ -248,7 +258,7 @@ try {
   await selectPlatform('搜狐')
   await openProgress()
   await shortcut('撤销标记（当前平台）').click()
-  await saved.waitFor()
+  await saveDraft()
   await page.evaluate(() => {
     const put = IDBObjectStore.prototype.put
     IDBObjectStore.prototype.put = function (...args) {
@@ -258,7 +268,9 @@ try {
     }
   })
   await markSent()
+  await button('保存草稿').click()
   await page.locator('.draft-status[data-state="save-error"]').waitFor()
+  await openProgress()
   await panel.getByText('当前进度尚未保存', { exact: false }).waitFor({ timeout: 2000 })
   await panelButton('重试保存').click()
   await saved.waitFor()
@@ -300,7 +312,7 @@ try {
   await button('完成编辑').click()
   await selectPlatform('头条')
   assert.equal(await headline.innerText(), confirmed)
-  await saved.waitFor()
+  await saveDraft()
 
   // An old tab must not overwrite another tab's progress or offer an unsafe retry.
   const newer = await context.newPage()
@@ -308,13 +320,16 @@ try {
   await newer.locator('.workspace[aria-busy="false"]').waitFor()
   await newer.getByRole('button', { name: '发稿进度', exact: true }).click()
   await newer.getByRole('checkbox', { name: '搜狐', exact: true }).uncheck()
+  await newer.getByRole('button', { name: '保存草稿', exact: true }).click()
   await newer.locator('.draft-status[data-state="saved"]').waitFor()
   await newer.close()
   await openProgress()
   await shortcut('重新标记已发（当前平台）').click()
   await assertAutoAdvance('公众号', true, '本页记录头条后切换到有改动的公众号，无需等待后台保存')
   await assertProgress({ 公众号: 'changed', 头条: 'sent', 搜狐: 'sent' }, '冲突前的本页操作只重标头条')
+  await button('保存草稿').click()
   await page.locator('.draft-status[data-state="conflict"]').waitFor()
+  await openProgress()
   await panel.getByText('刷新会丢失本页未保存的进度', { exact: false }).waitFor()
   assert.equal(await panelButton('重试保存').count(), 0, '冲突不能重试覆盖新版草稿')
   await page.reload()
@@ -363,10 +378,11 @@ try {
   await panelButton('全部选中').click()
   await assertTracked(platforms, '全部选中勾选六个平台')
   await assertProgress(allSelected, '全部选中仅将未选平台标为待发，保留已有状态')
-  await saved.waitFor()
+  await saveDraft()
+  await openProgress()
 
   await clearAll({ confirm: true, expected: allSelected, stage: '拒绝确认后保留全部勾选和状态' })
-  await saved.waitFor()
+  await saveDraft()
   await page.reload()
   await assertSource(markdownB)
   await assertProgress(allSelected, '全选并拒绝清空后的进度应在刷新后保留')
@@ -374,7 +390,7 @@ try {
   await assertTracked(platforms, '刷新后六个平台应仍已勾选')
 
   await clearAll({ accept: true, confirm: true, expected: {}, stage: '接受确认后清除所有勾选和状态' })
-  await saved.waitFor()
+  await saveDraft()
   await page.reload()
   await assertSource(markdownB)
   await assertProgress({}, '刷新后确认清空的进度不应恢复')
@@ -398,7 +414,7 @@ try {
   await assertCurrent('百家', '面板打开时撤销也应留在百家')
   await assertProgress(allPending, '清空前只剩待发状态')
   await clearAll({ confirm: false, expected: {}, stage: '只有待发时无需确认，直接清除所有勾选和状态' })
-  await saved.waitFor()
+  await saveDraft()
 
   await closeProgress()
   await selectPlatform('公众号')

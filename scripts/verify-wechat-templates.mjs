@@ -32,6 +32,15 @@ try {
   page.on('pageerror', (error) => errors.push(error.message))
   const button = (name) => page.getByRole('button', { name, exact: true })
   const picker = page.getByRole('button', { name: /^排版模板：/ })
+  // 手动保存：草稿只在保存后跨刷新保留；第一次保存先命名，直接沿用预填名。
+  const saveDraft = async () => {
+    await page.keyboard.press('ControlOrMeta+s')
+    const naming = page.getByRole('dialog', { name: '保存草稿' })
+    if (await naming.waitFor({ timeout: 1200 }).then(() => true).catch(() => false)) {
+      await naming.getByRole('button', { name: '保存', exact: true }).click()
+    }
+    await page.locator('.draft-status[data-state="saved"]').waitFor()
+  }
   const gallery = page.locator('.wechat-templates__popover')
   const choice = (name) => gallery.getByRole('button', { name, exact: true })
   const source = page.getByRole('textbox', { name: 'Markdown 源稿' })
@@ -313,7 +322,7 @@ try {
     await button('完成编辑').click()
   }
   assert.equal(await source.evaluate((el) => el.readOnly), true)
-  await page.locator('.draft-status[data-state="saved"]').waitFor()
+  await saveDraft()
   await page.reload()
   await page.locator('.draft-status[data-state="saved"]').waitFor()
   assert.equal(await source.inputValue(), markdown)

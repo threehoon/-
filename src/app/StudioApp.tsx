@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { WorkspaceDivider } from '@/app/WorkspaceDivider'
 import { DraftBackupControl } from '@/app/DraftBackupControl'
 import { DraftLibraryControl } from '@/app/DraftLibraryControl'
+import { SaveDraftButton, SaveNameDialog, UnsavedChangesDialog } from '@/app/DraftSaveControl'
 import type { CompatibilityLocation, CompatWarning, PlatformId, RenderedDocument } from '@/core/types'
 import type { StudioApi } from '@/app/use-studio'
 import { selectActiveTemplate, selectPlatformResult, selectTemplateEditConflict } from '@/app/studio-state'
@@ -24,11 +25,12 @@ const PANEL_ID = 'platform-panel'
 const DRAFT_LABELS: Readonly<Record<StudioApi['draftStatus'], string>> = {
   loading: '正在读取本机草稿…',
   ready: '',
+  unsaved: '有未保存的改动',
   saving: '正在保存到本机…',
   saved: '草稿已保存到本机',
-  'load-error': '无法读取本机草稿，自动保存未启用。离开前请导出整稿。',
+  'load-error': '无法读取本机草稿，草稿箱未启用。离开前请导出整稿。',
   'draft-unreadable': '上次打开的草稿无法读取。请从草稿箱打开其他稿件，或新建草稿；原记录不会被覆盖。',
-  'save-error': '草稿未能保存。继续编辑可重试，离开前请导出整稿。',
+  'save-error': '草稿未能保存。修改仍留在编辑器里，可再点「保存草稿」重试。',
   conflict: '另一标签页已更新草稿。若本页有未保存的改动，请先导出整稿，再刷新。',
 }
 
@@ -224,6 +226,23 @@ export function StudioApp({ api }: { readonly api: StudioApi }) {
     </p>
   )
 
+  const { saveDraft } = api
+  const runSave = useCallback(() => {
+    // 失败原因由顶栏的草稿状态提示呈现，这里只避免未处理的 Promise。
+    void saveDraft().catch(() => {})
+  }, [saveDraft])
+  useEffect(() => {
+    const saveOnShortcut = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229 || !(event.metaKey || event.ctrlKey) ||
+        event.key.toLowerCase() !== 's' || event.defaultPrevented) return
+      if (window.document.querySelector('dialog[open]')) return
+      event.preventDefault()
+      runSave()
+    }
+    window.addEventListener('keydown', saveOnShortcut)
+    return () => window.removeEventListener('keydown', saveOnShortcut)
+  }, [runSave])
+
   return (
     <div className="studio">
       <a className="skip-link" href="#source-markdown" hidden={focused || unreadableDraft}>
@@ -253,7 +272,9 @@ export function StudioApp({ api }: { readonly api: StudioApi }) {
         </div>
 
         <div className="topbar__actions">
-          <DraftLibraryControl disabled={(api.activeDraftId === null && !unreadableDraft) || api.restoringBackup} busy={api.changingDraft || typesetting}
+          <SaveDraftButton disabled={loadingDraft || api.restoringBackup || api.changingDraft}
+            dirty={api.dirty} saving={api.draftStatus === 'saving'} onSave={runSave} />
+          <DraftLibraryControl disabled={loadingDraft || api.draftStatus === 'load-error' || api.restoringBackup} busy={api.changingDraft || typesetting}
             drafts={api.drafts} activeId={api.activeDraftId} onRefresh={api.refreshDrafts} onCreate={api.newDraft}
             onSelect={api.selectDraft} onDelete={api.deleteDraft} onRename={api.renameDraft} onTogglePin={api.toggleDraftPin}
             onDuplicate={api.duplicateDraft} />
@@ -317,7 +338,7 @@ export function StudioApp({ api }: { readonly api: StudioApi }) {
             {state.report !== null || Object.keys(state.publishProgress).length > 0 ? (
               <PublishProgressControl key={api.activeDraftId ?? 'active'}
                 platforms={api.platforms} activeId={state.platform} progress={state.publishProgress}
-                draftStatus={api.draftStatus} onRetrySave={api.retryDraftSave}
+                draftStatus={api.draftStatus} onRetrySave={runSave}
                 markBlockReason={templateTrial ? '先应用或退出试排，再标记正式成稿。' : api.copyBlockReason}
                 onUpdate={(id, status, advance) => {
                   const next = api.updatePublishProgress(id, status, advance)
@@ -415,6 +436,13 @@ export function StudioApp({ api }: { readonly api: StudioApi }) {
         setAi((previous) => ({ config, remembered, revision: previous.revision + 1 }))
         setAiSettingsOpen(false)
       }} /> : null}
+      {api.saveNamePrompt ? (
+        <SaveNameDialog key={api.saveNamePrompt.value} value={api.saveNamePrompt.value}
+          onSubmit={(name) => api.submitSaveName(name)} onCancel={() => api.submitSaveName(null)} />
+      ) : null}
+      {api.unsavedPrompt ? (
+        <UnsavedChangesDialog name={api.unsavedPrompt.name} onChoose={api.answerUnsavedPrompt} />
+      ) : null}
     </div>
   )
 }

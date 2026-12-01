@@ -69,6 +69,16 @@ try {
     assert.equal(await article.locator('h2').getAttribute('style'), original.headingStyle)
     assert.equal(await article.innerText(), original.body)
   }
+  // 手动保存：第一次保存要先命名，之后的保存直接覆盖当前草稿。
+  const saveDraft = async (name) => {
+    await button('保存草稿').click()
+    const dialog = page.getByRole('dialog', { name: '保存草稿' })
+    if (await dialog.isVisible().catch(() => false)) {
+      await dialog.getByRole('textbox', { name: '草稿名' }).fill(name)
+      await dialog.getByRole('button', { name: '保存', exact: true }).click()
+    }
+    await page.locator('.draft-status[data-state="saved"]').waitFor()
+  }
 
   await page.goto(target.href)
   await page.locator('.workspace[aria-busy="false"]').waitFor()
@@ -154,7 +164,7 @@ try {
   await layout()
   await assertOriginalWechat(originalWechat)
 
-  await page.locator('.draft-status[data-state="saved"]').waitFor()
+  await saveDraft(title)
   await startTrial()
   const library = page.locator('.topbar').getByRole('button', { name: '草稿箱', exact: true })
   await library.click()

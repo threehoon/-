@@ -1766,6 +1766,8 @@ code {
   gap: var(--space-3);
   max-block-size: min(32rem, calc(100dvh - 2rem));
 }
+/* 标题可以很长：面板给足宽度，行内标题单行省略，行高保持一致。 */
+.draft-library-popover { width: min(26rem, calc(100% - 2rem)); }
 .draft-library-popover__header {
   display: flex;
   align-items: center;
@@ -1809,8 +1811,11 @@ code {
 }
 .draft-library-popover__duplicate { color: var(--meta); }
 .draft-library-popover__open {
-  justify-content: space-between;
-  gap: var(--space-3);
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: center;
+  gap: 2px;
+  min-inline-size: 0;
   padding-block: var(--space-2);
   text-align: start;
 }
@@ -1868,9 +1873,11 @@ code {
 .draft-library-popover__rename .draft-library-popover__input { flex: 1 1 auto; min-inline-size: 0; }
 .draft-library-popover__list [aria-current='true'] { background: var(--accent-soft); }
 .draft-library-popover__title {
+  display: block;
   min-inline-size: 0;
-  overflow-wrap: anywhere;
-  white-space: normal;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .draft-library-popover__meta {
   flex: none;
@@ -1883,6 +1890,43 @@ code {
 .draft-library-popover__empty { color: var(--muted); }
 .draft-library-popover__status:empty { display: none; }
 .draft-library-popover__status[data-failed='true'] { color: var(--warn); }
+
+/* ---------- 保存草稿 ---------- */
+
+.save-draft__dot {
+  inline-size: 7px;
+  block-size: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.draft-dialog {
+  display: grid;
+  gap: var(--space-3);
+  width: min(26rem, calc(100% - var(--space-8)));
+  max-height: calc(100dvh - var(--space-8));
+  margin: auto;
+  padding: var(--space-6);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--fg);
+  box-shadow: var(--elev-raised);
+}
+
+.draft-dialog::backdrop { background: color-mix(in srgb, var(--fg) 32%, transparent); }
+
+.draft-dialog form { display: grid; gap: var(--space-3); }
+
+.draft-dialog h2 { font-size: var(--text-xl); line-height: var(--leading-tight); }
+
+.draft-dialog p,
+.draft-dialog .field__label { color: var(--muted); font-size: var(--text-sm); overflow-wrap: anywhere; }
+
+.draft-dialog__error { color: var(--warn); }
+.draft-dialog__error:empty { display: none; }
+
+.draft-dialog__actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-2); }
 
 .preview__mast { display: contents; }
 

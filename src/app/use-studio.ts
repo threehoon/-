@@ -40,7 +40,7 @@ import {
 } from './studio-state'
 import type { BodyPatch, CopyKind, PublishProgressUpdate, StudioEvent, StudioState, StudioStatus } from './studio-state'
 import { escapeHtml, reasonOf } from './text'
-import { captureDraft, draftChanged, restoreDraft, type DraftStore, type DraftSummary } from './draft-store'
+import { captureDraft, draftChanged, draftDirty, DraftActionCancelled, restoreDraft, type DraftStore, type DraftSummary } from './draft-store'
 import { decodeDraftBackup, downloadDraftBackup, encodeDraftBackup } from './draft-backup'
 import { useDraftPersistence, type DraftStatus } from './use-draft-persistence'
 import { configureLiveLink, followLiveLink, projectLiveBody, renderPortableBody } from './live-link'
@@ -78,7 +78,12 @@ export interface StudioApi {
   readonly state: StudioState
   readonly status: StudioStatus
   readonly draftStatus: DraftStatus
-  readonly retryDraftSave: () => void
+  readonly dirty: boolean
+  readonly saveDraft: () => Promise<boolean>
+  readonly saveNamePrompt: { readonly value: string } | null
+  readonly submitSaveName: (name: string | null) => void
+  readonly unsavedPrompt: { readonly name: string | null } | null
+  readonly answerUnsavedPrompt: (choice: UnsavedChoice) => void
   readonly restoringBackup: boolean
   readonly changingDraft: boolean
   readonly drafts: readonly DraftSummary[]
@@ -178,6 +183,8 @@ function revokeObjectUrl(url: string): void {
   }
 }
 
+const hasIndexedDb = (): boolean => typeof indexedDB !== 'undefined'
+
 function typesetInput(ports: StudioPorts, state: StudioState, platformTemplates = state.platformTemplates): TypesetRequest {
   return {
     markdown: state.markdown,
@@ -186,6 +193,15 @@ function typesetInput(ports: StudioPorts, state: StudioState, platformTemplates 
     platformTemplates,
   }
 }
+
+/** 新建草稿保存时给命名框的建议名：排版标题优先，其次源稿首行标题。 */
+function suggestedDraftName(state: StudioState): string {
+  const source = state.markdown.replace(/^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/u, '')
+  const firstLine = source.trimStart().split(/\r?\n/u, 1)[0].replace(/^#{1,6}\s+/u, '').trim()
+  return state.report?.title?.trim() || firstLine || '未命名草稿'
+}
+
+export type UnsavedChoice = 'save' | 'discard' | 'cancel'
 
 export function useStudio(ports: StudioPorts): StudioApi {
   const [state, setState] = useState(() => createInitialState({ platform: DEFAULT_PLATFORM_ID }))
@@ -196,31 +212,36 @@ export function useStudio(ports: StudioPorts): StudioApi {
   const stateRef = useRef(state)
   const ownedObjectUrls = useRef(new Map<string, Blob>())
   const replacingDraft = useRef<Promise<unknown> | null>(null)
+  // 最近一次成功写入或打开的稿件；手动保存靠它判断编辑器里还有没有未保存的改动。
+  const savedRef = useRef<StudioState>(state)
   const [restoringBackup, setRestoringBackup] = useState(false)
   const [changingDraft, setChangingDraft] = useState(false)
+  const [saveNamePrompt, setSaveNamePrompt] = useState<{ value: string } | null>(null)
+  const nameAnswer = useRef<((name: string | null) => void) | null>(null)
+  const [unsavedPrompt, setUnsavedPrompt] = useState<{ name: string | null } | null>(null)
+  const unsavedAnswer = useRef<((choice: UnsavedChoice) => void) | null>(null)
   const restore = useCallback((store: DraftStore) => {
     if (!store.snapshot) return
     const restored = restoreDraft(store.snapshot, stateRef.current, ownedObjectUrls.current)
     setTemplateTrial(null)
+    savedRef.current = restored
     stateRef.current = restored
     setState(restored)
   }, [])
   const {
-    status: draftStatus, save, replace, drafts, activeId: activeDraftId,
-    create: createDraftRecord, switchTo: switchDraftRecord, remove: removeDraftRecord, refresh: refreshDrafts,
-    rename: renameDraftRecord, togglePin: toggleDraftPinRecord, duplicate: duplicateDraftRecord, currentName: currentDraftName,
+    status: draftStatus, dirty, markDirty, save: saveDraftRecord, replace, detach: detachDraft, drafts,
+    activeId: activeDraftId, create: createDraftRecord, switchTo: switchDraftRecord, remove: removeDraftRecord,
+    refresh: refreshDrafts, rename: renameDraftRecord, togglePin: toggleDraftPinRecord,
+    duplicate: duplicateDraftRecord, currentName: currentDraftName,
   } = useDraftPersistence(restore)
-  const retryDraftSave = useCallback(() => {
-    if (draftStatus === 'save-error' && !replacingDraft.current) save(stateRef.current, ownedObjectUrls.current)
-  }, [draftStatus, save])
   const commit = useCallback((updated: StudioState, previous: StudioState) => {
     if (replacingDraft.current || updated === previous) return
     const next = reconcilePublishProgress(previous, updated)
     stateRef.current = next
     setState(next)
     setTemplateTrial((trial) => trial && !canApplyTrial(trial, next) ? null : trial)
-    if (draftChanged(previous, next)) save(next, ownedObjectUrls.current)
-  }, [save])
+    markDirty(draftDirty(savedRef.current, next))
+  }, [markDirty])
   const dispatch = useCallback((event: StudioEvent) => {
     const previous = stateRef.current
     const next = studioReducer(previous, event)
@@ -241,7 +262,7 @@ export function useStudio(ports: StudioPorts): StudioApi {
   const copyRequest = useRef(0)
   const backupRequest = useRef(0)
 
-  const installDraft = useCallback((next: StudioState, images: ReadonlyMap<string, Blob>) => {
+  const installDraft = useCallback((next: StudioState, images: ReadonlyMap<string, Blob>, saved = true) => {
     ++importRequest.current
     ++copyRequest.current
     ++backupRequest.current
@@ -253,19 +274,29 @@ export function useStudio(ports: StudioPorts): StudioApi {
     setTemplateTrial(null)
     stateRef.current = next
     setState(next)
-  }, [])
+    if (saved) {
+      savedRef.current = next
+      markDirty(false)
+    } else {
+      // 导入的内容还没写进草稿箱：仍按未保存处理，保存时才命名建档。
+      markDirty(true)
+    }
+  }, [markDirty])
 
-  const changeDraft = useCallback(async (load: (initial: StudioState, images: Map<string, Blob>) => Promise<StudioState | null>) => {
+  const changeDraft = useCallback(async (
+    load: (initial: StudioState, images: Map<string, Blob>) => StudioState | null | Promise<StudioState | null>,
+    { saved = true }: { readonly saved?: boolean } = {},
+  ) => {
     const previous = stateRef.current
     if (replacingDraft.current || previous.typesetting) throw new Error('当前稿件正在处理，请完成后再试。')
     const initial = createInitialState({ platform: DEFAULT_PLATFORM_ID })
     const images = new Map<string, Blob>()
     setChangingDraft(true)
     try {
-      const operation = load(initial, images)
+      const operation = Promise.resolve(load(initial, images))
       replacingDraft.current = operation
       const next = await operation
-      if (next) installDraft({ ...next, generation: previous.generation + 1 }, images)
+      if (next) installDraft({ ...next, generation: previous.generation + 1 }, images, saved)
     } catch (error) {
       for (const url of images.keys()) revokeObjectUrl(url)
       throw error
@@ -275,20 +306,78 @@ export function useStudio(ports: StudioPorts): StudioApi {
     }
   }, [installDraft])
 
-  const newDraft = useCallback(() => changeDraft(async (initial, images) => {
-    await createDraftRecord(captureDraft(initial, images))
-    return initial
-  }), [changeDraft, createDraftRecord])
+  // 手动保存：先问名字再写入；已有草稿沿用当前名，重命名请用草稿箱的重命名。
+  const askSaveName = useCallback((suggestion: string) => new Promise<string | null>((resolve) => {
+    nameAnswer.current?.(null)
+    nameAnswer.current = resolve
+    setSaveNamePrompt({ value: suggestion })
+  }), [])
+
+  const submitSaveName = useCallback((name: string | null) => {
+    const resolve = nameAnswer.current
+    nameAnswer.current = null
+    setSaveNamePrompt(null)
+    resolve?.(name)
+  }, [])
+
+  const askUnsaved = useCallback((name: string | null) => new Promise<UnsavedChoice>((resolve) => {
+    unsavedAnswer.current?.('cancel')
+    unsavedAnswer.current = resolve
+    setUnsavedPrompt({ name })
+  }), [])
+
+  const answerUnsavedPrompt = useCallback((choice: UnsavedChoice) => {
+    const resolve = unsavedAnswer.current
+    unsavedAnswer.current = null
+    setUnsavedPrompt(null)
+    resolve?.(choice)
+  }, [])
+
+  const saveDraft = useCallback(async (): Promise<boolean> => {
+    if (replacingDraft.current) throw new Error('当前稿件正在处理，请稍后再保存。')
+    const snapshot = stateRef.current
+    const captured = captureDraft(snapshot, ownedObjectUrls.current, currentDraftName())
+    if (activeDraftId === null) {
+      const name = await askSaveName(suggestedDraftName(snapshot))
+      if (name === null) return false
+      await createDraftRecord({ ...captured, name })
+    } else {
+      await saveDraftRecord(captured)
+    }
+    savedRef.current = snapshot
+    markDirty(draftDirty(snapshot, stateRef.current))
+    return true
+  }, [activeDraftId, askSaveName, createDraftRecord, currentDraftName, markDirty, saveDraftRecord])
+
+  // 新建、切稿、复制、导入前先处理未保存的改动；返回 false 表示用户留在原稿。
+  const confirmLeave = useCallback(async (): Promise<boolean> => {
+    if (replacingDraft.current || !draftDirty(savedRef.current, stateRef.current)) return true
+    const choice = await askUnsaved(currentDraftName())
+    if (choice === 'cancel') return false
+    if (choice === 'discard') return true
+    return saveDraft()
+  }, [askUnsaved, currentDraftName, saveDraft])
+
+  const newDraft = useCallback(async () => {
+    if (!(await confirmLeave())) throw new DraftActionCancelled()
+    await changeDraft((initial) => {
+      detachDraft()
+      return initial
+    })
+  }, [changeDraft, confirmLeave, detachDraft])
 
   const selectDraft = useCallback(async (id: string) => {
-    if (id !== activeDraftId) {
-      await changeDraft((initial, images) => switchDraftRecord(id, (snapshot) => restoreDraft(snapshot, initial, images)))
-    }
-  }, [activeDraftId, changeDraft, switchDraftRecord])
+    if (id === activeDraftId) return
+    if (!(await confirmLeave())) throw new DraftActionCancelled()
+    await changeDraft((initial, images) => switchDraftRecord(id, (snapshot) => restoreDraft(snapshot, initial, images)))
+  }, [activeDraftId, changeDraft, confirmLeave, switchDraftRecord])
 
-  const deleteDraft = useCallback((draft: DraftSummary) => changeDraft((initial, images) =>
-    removeDraftRecord(draft, captureDraft(initial, images), (snapshot) => restoreDraft(snapshot, initial, images)),
-  ), [changeDraft, removeDraftRecord])
+  const deleteDraft = useCallback((draft: DraftSummary) => changeDraft(async (initial, images) => {
+    const replacement = await removeDraftRecord(draft, (snapshot) => restoreDraft(snapshot, initial, images))
+    if (replacement) return replacement
+    // 删掉最后一篇时编辑器换成未保存的新稿；删别的稿不影响正在编辑的内容。
+    return draft.id === activeDraftId ? initial : null
+  }), [activeDraftId, changeDraft, removeDraftRecord])
 
   const renameDraft = useCallback((draft: DraftSummary, name: string) => changeDraft(async () => {
     await renameDraftRecord(draft, name)
@@ -300,9 +389,11 @@ export function useStudio(ports: StudioPorts): StudioApi {
     return null
   }), [changeDraft, toggleDraftPinRecord])
 
-  const duplicateDraft = useCallback((draft: DraftSummary) => changeDraft((initial, images) =>
-    duplicateDraftRecord(draft, (snapshot) => restoreDraft(snapshot, initial, images)),
-  ), [changeDraft, duplicateDraftRecord])
+  const duplicateDraft = useCallback(async (draft: DraftSummary) => {
+    if (!(await confirmLeave())) throw new DraftActionCancelled()
+    await changeDraft((initial, images) =>
+      duplicateDraftRecord(draft, (snapshot) => restoreDraft(snapshot, initial, images)))
+  }, [changeDraft, confirmLeave, duplicateDraftRecord])
 
   const exportBackup = useCallback(async () => {
     const snapshot = stateRef.current
@@ -607,19 +698,17 @@ export function useStudio(ports: StudioPorts): StudioApi {
     }
     if (outcome.ok) {
       const imported = { type: 'import/succeeded', markdown: outcome.markdown, fileName: outcome.fileName } as const
-      if (activeDraftId !== null) {
+      if (activeDraftId !== null || hasIndexedDb()) {
+        if (!(await confirmLeave())) return
         try {
-          await changeDraft(async (initial, images) => {
-            if (!isEmptyDraft(current)) {
-              const next = studioReducer(initial, imported)
-              await createDraftRecord(captureDraft(next, images))
-              return { ...next, importNotice: next.importNotice && { ...next.importNotice, detail: '已另存为新草稿，上一稿仍在草稿箱。' } }
-            }
-            const next = studioReducer(current, imported)
-            await replace(captureDraft(next, ownedObjectUrls.current, currentDraftName()), 'empty-import')
-            return next
-          })
+          await changeDraft((initial) => {
+            // 导入的内容先留在编辑器里：草稿箱只在用户点「保存」时新增记录，原稿不会被悄悄覆盖。
+            detachDraft()
+            const next = studioReducer(initial, imported)
+            return { ...next, importNotice: next.importNotice && { ...next.importNotice, detail: '已载入编辑器，点「保存草稿」并命名后才会进入草稿箱。' } }
+          }, { saved: false })
         } catch (error) {
+          if (error instanceof DraftActionCancelled) return
           if (request === importRequest.current) dispatch({ type: 'import/failed', message: `未导入「${file.name}」。`, detail: reasonOf(error) })
         }
         return
@@ -637,7 +726,7 @@ export function useStudio(ports: StudioPorts): StudioApi {
       return
     }
     dispatch({ type: 'import/failed', message: outcome.message, detail: outcome.detail })
-  }, [activeDraftId, changeDraft, createDraftRecord, currentDraftName, dispatch, draftStatus, replace])
+  }, [activeDraftId, changeDraft, confirmLeave, detachDraft, dispatch, draftStatus])
 
   const copy = useCallback(
     async (kind: CopyKind, previewWarnings: readonly CompatWarning[]) => {
@@ -813,7 +902,12 @@ export function useStudio(ports: StudioPorts): StudioApi {
     state,
     status: selectStatus(state),
     draftStatus,
-    retryDraftSave,
+    dirty,
+    saveDraft,
+    saveNamePrompt,
+    submitSaveName,
+    unsavedPrompt,
+    answerUnsavedPrompt,
     restoringBackup,
     changingDraft,
     drafts,

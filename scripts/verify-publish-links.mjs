@@ -170,7 +170,12 @@ export async function verifyPublishLinks({ browser, target, out }) {
         assert(await publish.isVisible())
         assert(!(await linksNav.isVisible()))
         await page.locator('.panel--source input[accept^=".md,"]').setInputFiles({ name: '新稿.md', mimeType: 'text/markdown', buffer: Buffer.from(DRAFT) })
-        await page.getByText('已另存为新草稿，上一稿仍在草稿箱。', { exact: true }).waitFor()
+        // 导入只改编辑器：当前还有未保存改动时先确认替换，保存后才成为新草稿。
+        const unsavedImport = page.getByRole('dialog', { name: '当前草稿还没保存' })
+        if (await unsavedImport.waitFor({ timeout: 1500 }).then(() => true).catch(() => false)) {
+          await unsavedImport.getByRole('button', { name: '不保存', exact: true }).click()
+        }
+        await page.getByText('已载入编辑器，点「保存草稿」并命名后才会进入草稿箱。', { exact: true }).waitFor()
         await page.locator('.status-chip[data-state="ready"]').waitFor()
         await publish.click()
         await linksNav.waitFor()

@@ -43,8 +43,19 @@ function bind(page) {
     await button(label).click()
     await (await chooser).setFiles(file)
   }
+  // 手动保存：草稿只在这时写入；第一次保存先命名，之后直接覆盖。
+  // 专注模式下顶栏隐藏，用 Ctrl/⌘+S 触发同一个保存入口。
+  const saveDraft = async (name = '恢复测试稿') => {
+    await page.keyboard.press('ControlOrMeta+s')
+    const naming = page.getByRole('dialog', { name: '保存草稿' })
+    if (await naming.waitFor({ timeout: 1200 }).then(() => true).catch(() => false)) {
+      await naming.getByRole('textbox', { name: '草稿名' }).fill(name)
+      await naming.getByRole('button', { name: '保存', exact: true }).click()
+    }
+    await status('saved').waitFor()
+  }
   return {
-    page, button, status, choose, saved: () => status('saved').waitFor(),
+    page, button, status, choose, saveDraft, saved: () => status('saved').waitFor(),
     source: page.getByRole('textbox', { name: 'Markdown 源稿' }),
     edit: page.getByRole('textbox', { name: '成稿正文' }),
     title: page.getByRole('textbox', { name: '当前平台标题' }),
@@ -87,7 +98,7 @@ try {
   let ui = await open(context.pages()[0])
   assert.equal(await ui.source.inputValue(), '')
   await ui.source.fill(markdown)
-  await ui.saved()
+  await ui.saveDraft()
   await ui.page.close()
   ui = await open()
   assert.equal(await ui.source.inputValue(), markdown, '关闭并重新打开标签页，恢复未排版原稿')
@@ -124,7 +135,7 @@ try {
   await ui.page.keyboard.press('End')
   await ui.choose('插入图片', { name: 'inserted.png', mimeType: 'image/png', buffer: png })
   await decoded(ui.edit.getByAltText('inserted'))
-  await ui.saved()
+  await ui.saveDraft()
   await shot(ui, 'focus-saved-1440')
   await ui.page.setViewportSize({ width: 390, height: 844 })
   assert(await ui.status('saved').isVisible())
@@ -135,7 +146,7 @@ try {
   await ui.tab(/头条/).click()
   await ui.button('编辑正文').click()
   await ui.title.fill('头条独立标题')
-  await ui.saved()
+  await ui.saveDraft()
 
   const openAi = async ({ page, button }) => {
     await button('AI 设置').click()
@@ -242,12 +253,14 @@ try {
   await decoded(ui.article.getByAltText('inserted'))
   await ui.button('编辑正文').click()
   assert.equal(await ui.title.inputValue(), '公众号独立标题')
-  await ui.saved()
+  // 切换平台也算草稿改动；手动保存后才回到「已保存」。
+  await ui.saveDraft()
   await shot(ui, 'restored-1440')
 
   // Simulate a quota error at the actual write boundary; a failed transaction may not replace the last draft.
   await failNext(ui, 'IDBObjectStore', 'put', 'QuotaExceededError')
   await ui.title.fill('未保存的标题')
+  await ui.button('保存草稿').click()
   await ui.status('save-error').waitFor()
   assert.equal(await ui.title.inputValue(), '未保存的标题')
   assert(await ui.page.evaluate(() => !window.dispatchEvent(new Event('beforeunload', { cancelable: true }))))
@@ -256,9 +269,11 @@ try {
   await other.button('编辑正文').click()
   assert.equal(await other.title.inputValue(), '公众号独立标题', '失败写入未覆盖旧草稿')
   await ui.title.fill('重试后保存的标题')
+  await ui.button('保存草稿').click()
   await ui.saved()
   assert(await ui.page.evaluate(() => window.dispatchEvent(new Event('beforeunload', { cancelable: true }))))
   await other.title.fill('旧标签不应覆盖先保存的标题')
+  await other.button('保存草稿').click()
   await other.status('conflict').waitFor()
   await ui.page.reload()
   await ui.saved()
@@ -268,14 +283,19 @@ try {
   const newDraft = { name: 'new.md', mimeType: 'text/markdown', buffer: Buffer.from('# 新原稿\n\n新正文。') }
   const importFile = ui.page.locator('.panel--source > input[type=file]')
   await importFile.setInputFiles(newDraft)
+  // 导入只把内容放进编辑器；当前还有未保存的改动时先确认替换。
+  const replacePrompt = ui.page.getByRole('dialog', { name: '当前草稿还没保存' })
+  if (await replacePrompt.waitFor({ timeout: 1500 }).then(() => true).catch(() => false)) {
+    await replacePrompt.getByRole('button', { name: '不保存', exact: true }).click()
+  }
   await ui.page.getByText(/已导入 new\.md/).waitFor()
-  await ui.saved()
+  await ui.saveDraft('新原稿')
   await ui.page.reload()
   await ui.saved()
   assert.equal(await ui.source.inputValue(), '# 新原稿\n\n新正文。')
   assert.equal(await ui.article.count(), 0)
   await ui.button('草稿箱').click()
-  await ui.button('恢复测试标题').click()
+  await ui.button('恢复测试稿').click()
   await ui.article.getByAltText('inserted').waitFor()
   assert.equal(await ui.source.inputValue(), markdown, '导入新稿后可返回原稿及本地配图')
 

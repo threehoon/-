@@ -237,25 +237,33 @@ export async function verifyDraftCheck({ browser, target, png }) {
       assert(await check.evaluate((el) => el === document.activeElement), '关闭内容检查后回到入口')
       assert.deepEqual(await measure(), before, '关闭内容检查不应移动正文')
     }
-    const drop = (element, files, caret) => element.evaluate((el, { files, caret }) => {
-      const transfer = new DataTransfer()
-      for (const { name, type, bytes, size } of files) {
-        transfer.items.add(new File([new Uint8Array(bytes ?? size)], name, { type }))
+    const drop = async (element, files, caret, { discardUnsaved = false } = {}) => {
+      await element.evaluate((el, { files, caret }) => {
+        const transfer = new DataTransfer()
+        for (const { name, type, bytes, size } of files) {
+          transfer.items.add(new File([new Uint8Array(bytes ?? size)], name, { type }))
+        }
+        const point = { clientX: 0, clientY: 0 }
+        if (caret) {
+          const block = Array.from(el.querySelectorAll('p')).find((candidate) => candidate.textContent === caret.text)
+          const range = document.createRange()
+          range.setStart(block.firstChild, caret.offset)
+          range.collapse(true)
+          const rect = range.getBoundingClientRect()
+          point.clientX = Math.max(1, rect.x)
+          point.clientY = rect.y + rect.height / 2
+        }
+        for (const event of ['dragover', 'drop']) {
+          el.dispatchEvent(new DragEvent(event, { bubbles: true, cancelable: true, dataTransfer: transfer, ...point }))
+        }
+      }, { files, caret })
+      if (!discardUnsaved) return
+      // 导入内容先落在编辑器里；当前还有未保存的改动时先确认替换。
+      const prompt = page.getByRole('dialog', { name: '当前草稿还没保存' })
+      if (await prompt.waitFor({ timeout: 1500 }).then(() => true).catch(() => false)) {
+        await prompt.getByRole('button', { name: '不保存', exact: true }).click()
       }
-      const point = { clientX: 0, clientY: 0 }
-      if (caret) {
-        const block = Array.from(el.querySelectorAll('p')).find((candidate) => candidate.textContent === caret.text)
-        const range = document.createRange()
-        range.setStart(block.firstChild, caret.offset)
-        range.collapse(true)
-        const rect = range.getBoundingClientRect()
-        point.clientX = Math.max(1, rect.x)
-        point.clientY = rect.y + rect.height / 2
-      }
-      for (const event of ['dragover', 'drop']) {
-        el.dispatchEvent(new DragEvent(event, { bubbles: true, cancelable: true, dataTransfer: transfer, ...point }))
-      }
-    }, { files, caret })
+    }
     const text = (name, value) => ({ name, type: 'text/plain', bytes: [...Buffer.from(value)] })
     const typeset = async () => {
       await page.getByRole('button', { name: '一键排版', exact: true }).click()
@@ -273,7 +281,7 @@ export async function verifyDraftCheck({ browser, target, png }) {
       '插入图片测试：图前图后',
     ].join('\n\n')
 
-    await drop(source, [text('校对样稿.txt', draft)])
+    await drop(source, [text('校对样稿.txt', draft)], undefined, { discardUnsaved: true })
     await page.getByText(/已导入 校对样稿/).waitFor()
     assert.equal(await source.inputValue(), draft)
     assert.equal(await source.evaluate((el) => el.readOnly), true)
@@ -288,7 +296,7 @@ export async function verifyDraftCheck({ browser, target, png }) {
     const onImportDialog = async (dialog) => { importDialogs.push(dialog.message()); await dialog.dismiss() }
     page.on('dialog', onImportDialog)
     try {
-      await drop(source, [text('新版.md', draft.replaceAll('\n', '\r\n'))])
+      await drop(source, [text('新版.md', draft.replaceAll('\n', '\r\n'))], undefined, { discardUnsaved: true })
       await page.getByText(/已导入 新版/u).waitFor()
       assert.equal(await source.inputValue(), draft)
       assert.deepEqual(importDialogs, [], '新文件自动另建草稿，无覆盖确认')
@@ -635,7 +643,7 @@ export async function verifyDraftCheck({ browser, target, png }) {
     assert.equal(await findings.count(), 0)
     replyKind = 'normal'
     const isolationDraft = '# 平台独立验收\n\n请访问[网站链接](https://example.test/site)。\n\n故意整段删掉的原文。\n\n这里是完全不同的相邻段。'
-    await drop(source, [text('平台独立验收.md', isolationDraft)])
+    await drop(source, [text('平台独立验收.md', isolationDraft)], undefined, { discardUnsaved: true })
     await page.getByText(/已导入 平台独立验收/u).waitFor()
     await typeset()
     const sohu = page.getByRole('tab', { name: /^搜狐/ })
@@ -678,7 +686,7 @@ export async function verifyDraftCheck({ browser, target, png }) {
 
     // Deleting the last paragraph keeps the editor active and leaves the original untouched.
     const lastDraft = '# 空稿编辑测试\n\n最后一段。'
-    await drop(source, [text('最后一段.md', lastDraft)])
+    await drop(source, [text('最后一段.md', lastDraft)], undefined, { discardUnsaved: true })
     await page.getByText(/已导入 最后一段/u).waitFor()
     await typeset()
     await edit.click()

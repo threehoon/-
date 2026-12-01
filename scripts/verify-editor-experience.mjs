@@ -49,6 +49,17 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
     await typeset()
   }
 
+  // 手动保存：需要跨刷新保留稿件时显式保存，第一次保存会先问草稿名。
+  async function saveDraft() {
+    await page.getByRole('button', { name: '保存草稿', exact: true }).click()
+    const dialog = page.getByRole('dialog', { name: '保存草稿' })
+    if (await dialog.isVisible().catch(() => false)) {
+      await dialog.getByRole('textbox', { name: '草稿名' }).fill('编辑体验验收稿')
+      await dialog.getByRole('button', { name: '保存', exact: true }).click()
+    }
+    await page.locator('.draft-status[data-state="saved"]').waitFor()
+  }
+
   async function selectIn(locator, start, end = start) {
     await locator.evaluate((el, [from, to]) => {
       el.closest('[contenteditable]').focus({ preventScroll: true })
@@ -977,7 +988,7 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
     await exitFocus.click()
     assert.equal(await view.count(), 0)
     assert.equal(await editor.evaluate((el) => Number(getComputedStyle(el).zoom)), 1)
-    await page.locator('.draft-status[data-state="saved"]').waitFor()
+    await saveDraft()
     await page.reload()
     await openFocus.click()
     near((await canvasDimensions()).width, selectedWidth, '刷新后恢复宽度设置')
@@ -1020,6 +1031,8 @@ export async function verifyEditorExperience({ page, context, source, trigger, c
     await preflight.waitFor({ state: 'hidden' })
     assert(await exitFocus.isVisible(), 'Esc 应先关闭预检，而不是退出专注编辑')
 
+    await exitFocus.click()
+    await saveDraft()
     await page.evaluate((key) => localStorage.setItem(key, '800,50,75'), prefsKey)
     await page.reload()
     await page.setViewportSize({ width: 1440, height: 722 })

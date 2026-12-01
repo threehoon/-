@@ -113,7 +113,7 @@ export interface PreviewPanelProps {
   readonly onOpenAiSettings?: () => void
 }
 
-/** 输入法候选不是成稿，不进入联动、自动保存或发稿进度。 */
+/** 输入法候选不是成稿，不进入联动、草稿保存或发稿进度。 */
 function PlatformTitleInput({ value, onEdit }: { readonly value: string; readonly onEdit: (value: string) => void }) {
   const composing = useRef(false)
   const [candidate, setCandidate] = useState<string | null>(null)

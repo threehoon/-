@@ -58,6 +58,13 @@ export function draftChanged(previous: StudioState, next: StudioState): boolean 
     (previous.markdown !== '' || next.markdown !== '')
 }
 
+/** 编辑器里是否还有没写进草稿箱的改动；手动保存用它决定「未保存」提示和离开前确认。 */
+export function draftDirty(saved: StudioState, current: StudioState): boolean {
+  // 切换平台只是查看位置，不计入未保存改动；保存时仍会一起写入。
+  return saved.publishProgress !== current.publishProgress ||
+    SAVED_FIELDS.some((field) => field !== 'platform' && saved[field] !== current[field])
+}
+
 function mapDraftImages(state: DraftState, mapUrl: (url: string) => string, portable = false): DraftState {
   const { report } = state
   const mapHtml = (html: string) => {
@@ -195,6 +202,14 @@ export function isSnapshot(value: unknown, portable = false, inlineImages?: Set<
 
 export class DraftConflict extends Error {}
 
+/** 用户在「保存 / 不保存 / 取消」里选了取消：界面保持原样，也不算失败。 */
+export class DraftActionCancelled extends Error {
+  constructor() {
+    super('已取消此次操作。')
+    this.name = 'DraftActionCancelled'
+  }
+}
+
 export function restoreDraft(snapshot: DraftSnapshot, initial: StudioState, ownedImages: Map<string, Blob>, portable = false): StudioState {
   const urls = new Map<string, string>()
   try {
@@ -238,6 +253,8 @@ type StoredSummary = Omit<DraftSummary, 'revision' | 'pinned' | 'excerpt'> & {
 export interface DraftStore {
   readonly activeId: string | null
   readonly activeName: string | null
+  /** 上次选中的草稿记录存在但读不出来；此时应提示用户换稿，而不是当成新稿覆盖。 */
+  readonly activeBroken: boolean
   readonly snapshot: DraftSnapshot | null
   readonly initialDrafts: readonly DraftSummary[]
   list(): Promise<readonly DraftSummary[]>
@@ -251,7 +268,11 @@ export interface DraftStore {
     readonly summary: DraftSummary
   }>
   switchTo<T>(id: string, prepare: (snapshot: DraftSnapshot) => T): Promise<T>
-  remove<T>(draft: DraftSummary, blank: DraftSnapshot, prepare: (snapshot: DraftSnapshot) => T): Promise<{
+  /**
+   * 删除草稿。删掉的就是当前稿时返回接替它的最近可读稿；
+   * 没有其他草稿时返回 null，编辑器停在未保存的新稿上。
+   */
+  remove<T>(draft: DraftSummary, prepare: (snapshot: DraftSnapshot) => T): Promise<{
     readonly state: T
     readonly remaining: readonly DraftSummary[]
   } | null>
@@ -461,11 +482,14 @@ export async function openDraftStore(): Promise<DraftStore> {
     const selected = await readRecord(db, ACTIVE_KEY)
     const selectedId = isDraftId(selected) ? selected : KEY
     const loaded = await readDraft(db, selectedId).catch(() => null)
-    let active = loaded ? { id: selectedId, revision: loaded.revision, name: loaded.snapshot?.name ?? null } : null
+    // 手动保存模式下，没有可读快照就是「未保存的新稿」，不算坏稿；只有明确选中过的记录读不出来才算坏稿。
+    let active = loaded?.snapshot ? { id: selectedId, revision: loaded.revision, name: loaded.snapshot.name ?? null } : null
+    const activeBroken = loaded === null && selectedId !== KEY
     const list = async () => (await readLibrary(db)).entries
     return {
       get activeId() { return active?.id ?? null },
       get activeName() { return active?.name ?? null },
+      activeBroken,
       snapshot: loaded?.snapshot ?? null,
       initialDrafts: await list(),
       list,
@@ -477,7 +501,7 @@ export async function openDraftStore(): Promise<DraftStore> {
         const now = Date.now()
         let summary = summarize(id, next, now, expected + 1)
         await writeDraft(db, id, expected, (store, listed) => {
-          // 自动保存不能丢掉另一入口刚设置的特别保存标记。
+          // 保存不能丢掉另一入口刚设置的特别保存标记。
           summary = summarize(id, next, now, expected + 1, isSummary(listed) && listed.pinned === true)
           store.put({ revision: expected + 1, snapshot }, id)
           store.put(summary, summaryKey(id))
@@ -590,27 +614,24 @@ export async function openDraftStore(): Promise<DraftStore> {
         active = { id, revision: target.revision, name: target.snapshot.name ?? null }
         return prepared
       },
-      remove: async (draft, blank, prepare) => {
+      remove: async (draft, prepare) => {
         if (!isDraftId(draft.id)) throw new Error('Invalid draft ID')
         const current = active
-        const library = !current || current.id === draft.id ? await readLibrary(db) : null
+        const deletingActive = current === null || current.id === draft.id
+        const library = deletingActive ? await readLibrary(db) : null
         const remaining = library?.entries.filter(({ id }) => id !== draft.id) ?? []
-        let next: { id: string; expected: number; name: string | null; state: ReturnType<typeof prepare>; created: DraftSummary | null } | null = null
+        let next: { id: string; expected: number; name: string | null; state: ReturnType<typeof prepare> } | null = null
         if (library) {
           const candidates = [...remaining].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
           for (const { id, revision } of candidates) {
             const entry = await readDraft(db, id).catch(() => null)
             if (!entry?.snapshot) continue
             if (entry.revision !== revision) throw new DraftConflict('Replacement draft changed in another tab')
-            next = { id, expected: entry.revision, name: entry.snapshot.name ?? null, state: prepare(entry.snapshot), created: null }
+            next = { id, expected: entry.revision, name: entry.snapshot.name ?? null, state: prepare(entry.snapshot) }
             break
           }
-          if (!next) {
-            const id = newDraftId()
-            next = { id, expected: 0, name: blank.name ?? null, state: prepare(blank), created: summarize(id, blank, Date.now(), 1) }
-          }
         }
-        const fallbackId = next?.id ?? current?.id
+        const fallbackId = next?.id
         await updateRecords(db, [draft.id, summaryKey(draft.id), ACTIVE_KEY, ...(fallbackId ? [fallbackId] : [])],
           (store, [stored, summary, selected, fallback]) => {
             const actual = revisionOf(stored)
@@ -618,23 +639,21 @@ export async function openDraftStore(): Promise<DraftStore> {
             if (!listed || actual !== draft.revision ||
               (current?.id === draft.id && actual !== current.revision)) throw new DraftConflict('Draft changed in another tab')
             if (next && revisionOf(fallback) !== next.expected) throw new DraftConflict('Replacement draft changed in another tab')
-            if (!next && selected === draft.id && (revisionOf(fallback) === null || (fallback === undefined && fallbackId !== KEY))) {
-              throw new DraftConflict('Active draft changed in another tab')
-            }
 
             // Keep no manuscript data, but prevent legacy tabs (including blank ones) from writing `current` again.
             if (draft.id === KEY) store.put({ deleted: true }, KEY)
             else store.delete(draft.id)
             store.delete(summaryKey(draft.id))
-            if (next?.created) {
-              store.put({ revision: 1, snapshot: blank }, next.id)
-              store.put(next.created, summaryKey(next.id))
-            }
-            if (fallbackId && (next || selected === draft.id)) store.put(fallbackId, ACTIVE_KEY)
+            // 删掉最后一篇时不写空草稿：编辑器停在未保存的新稿上，草稿箱只在用户保存时新增记录。
+            if (fallbackId) store.put(fallbackId, ACTIVE_KEY)
+            else if (selected === draft.id) store.delete(ACTIVE_KEY)
           }, library?.library)
-        if (!next) return null
-        active = { id: next.id, revision: next.created ? 1 : next.expected, name: next.name }
-        return { state: next.state, remaining: next.created ? [...remaining, next.created] : remaining }
+        if (!next) {
+          if (deletingActive) active = null
+          return null
+        }
+        active = { id: next.id, revision: next.expected, name: next.name }
+        return { state: next.state, remaining }
       },
     }
   } catch (error) {
