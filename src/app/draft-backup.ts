@@ -1,4 +1,5 @@
 import { isSnapshot, type DraftSnapshot } from './draft-store'
+import { rasterizeImageAsPng } from '@/core/images/portable-image'
 
 const FORMAT = 'typeset-studio-backup'
 const VERSION = 2
@@ -73,18 +74,10 @@ async function portableImage(image: Blob): Promise<Blob> {
   if (image.type !== 'image/svg+xml') throw new Error('备份包含不支持的配对图片格式，请重新配对为 PNG 或 JPG。')
   // The SVG is opened only in image context (no scripts or external subresources).
   // Only the rasterized pixels, never the SVG document, go into the portable file.
-  return withDecodedImage(image, (preview) => {
-    const scale = Math.min(1, 2048 / Math.max(preview.naturalWidth, preview.naturalHeight))
-    const canvas = document.createElement('canvas')
-    canvas.width = Math.max(1, Math.round(preview.naturalWidth * scale))
-    canvas.height = Math.max(1, Math.round(preview.naturalHeight * scale))
-    const context = canvas.getContext('2d')
-    if (!context) throw new Error('无法将 SVG 配图转换为 PNG。')
-    context.drawImage(preview, 0, 0, canvas.width, canvas.height)
-    return new Promise<Blob>((resolve, reject) => canvas.toBlob((bitmap) => {
-      if (bitmap && bitmap.size <= MAX_IMAGE_BYTES) resolve(bitmap)
-      else reject(new Error('无法将 SVG 配图转换为不超过 20 MB 的 PNG。'))
-    }, 'image/png'))
+  return withDecodedImage(image, async (preview) => {
+    const bitmap = await rasterizeImageAsPng(preview)
+    if (bitmap.size > MAX_IMAGE_BYTES) throw new Error('无法将 SVG 配图转换为不超过 20 MB 的 PNG。')
+    return bitmap
   })
 }
 

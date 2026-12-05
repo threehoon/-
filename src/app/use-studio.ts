@@ -18,8 +18,8 @@ import { readMarkdownFile } from '@/features/source/import-markdown'
 import { censusOf, parseInertArticleHtml, type ContentCensus } from '@/features/preview/content-census'
 import { reassessWarnings } from '@/features/preview/assess'
 import { compatibilityTargets } from '@/features/preview/issue-locations'
-import { canRestyleProjectedBody } from '@/core/markdown/project-draft'
 import { stripArticleSourceMarkers } from '@/core/render/source-markers'
+import { embedClipboardImages } from '@/core/images/portable-image'
 import { reviewPublishDocument, type PublishReviewResult } from '@/core/publish-review/review'
 import {
   createInitialState,
@@ -31,11 +31,13 @@ import {
   selectActiveFailure,
   selectCopyBlockReason,
   selectPlatformResult,
+  selectPreviewDocument,
   selectPatchBlockReason,
   selectStatus,
   selectSucceededPlatforms,
   selectActiveTemplate,
-  selectTemplateEditConflict,
+  selectTemplateBlockReason,
+  selectTemplateEditWarning,
   studioReducer,
 } from './studio-state'
 import type { BodyPatch, CopyKind, PublishProgressUpdate, StudioEvent, StudioState, StudioStatus } from './studio-state'
@@ -43,7 +45,7 @@ import { escapeHtml, reasonOf } from './text'
 import { captureDraft, draftChanged, draftDirty, DraftActionCancelled, restoreDraft, type DraftStore, type DraftSummary } from './draft-store'
 import { decodeDraftBackup, downloadDraftBackup, encodeDraftBackup } from './draft-backup'
 import { useDraftPersistence, type DraftStatus } from './use-draft-persistence'
-import { configureLiveLink, followLiveLink, projectLiveBody, renderPortableBody } from './live-link'
+import { configureLiveLink, followLiveLink, projectLiveBody, renderPortableBody, retryLiveLink } from './live-link'
 
 const COPY_NOTICE_MS = 2000
 const NO_WARNINGS: readonly CompatWarning[] = []
@@ -53,6 +55,8 @@ type TemplateApply = Extract<StudioEvent, { type: 'template/applied' }>
 interface TemplateTrial {
   readonly template: WechatTemplateId
   readonly document: RenderedDocument
+  readonly warning?: string | null
+  readonly followCount?: number
 }
 
 interface PreparedTemplateTrial extends TemplateTrial {
@@ -128,7 +132,10 @@ export interface StudioApi {
   readonly hasPlatformEdits: boolean
   readonly patchBlockReason: string | null
   readonly discardPatch: () => void
-  readonly setLiveLinkTargets: (targets: readonly PlatformId[]) => string | null
+  readonly setLiveLinkTargets: (targets: readonly PlatformId[], followTemplate: boolean) => string | null
+  readonly retryLiveLink: () => string | null
+  readonly notice: StudioState['notice']
+  readonly dismissNotice: () => void
   readonly runTypeset: () => void
   readonly importFiles: (files: readonly File[]) => Promise<void>
   readonly copy: (kind: CopyKind, previewWarnings: readonly CompatWarning[]) => Promise<void>
@@ -251,15 +258,23 @@ export function useStudio(ports: StudioPorts): StudioApi {
     const next = studioReducer(previous, event)
     if (next !== previous) commit(followLiveLink(next, event, ports), previous)
   }, [commit, ports])
-  const setLiveLinkTargets = useCallback((targets: readonly PlatformId[]): string | null => {
+  const setLiveLinkTargets = useCallback((targets: readonly PlatformId[], followTemplate: boolean): string | null => {
     const snapshot = stateRef.current
     try {
-      commit(configureLiveLink(snapshot, targets, ports), snapshot)
+      commit(configureLiveLink(snapshot, targets, ports, followTemplate), snapshot)
       return null
     } catch (error) {
       return `未更新联动，目标平台草稿保持原样。${reasonOf(error)}`
     }
   }, [commit, ports])
+  const retryLiveTargets = useCallback((): string | null => {
+    const snapshot = stateRef.current
+    commit(retryLiveLink(snapshot, ports), snapshot)
+    return stateRef.current.liveLink?.error ?? null
+  }, [commit, ports])
+  const dismissNotice = useCallback(() => {
+    dispatch({ type: 'notice/dismissed' })
+  }, [dispatch])
   const typesetTimer = useRef<number | null>(null)
   const noticeTimer = useRef<number | null>(null)
   const importRequest = useRef(0)
@@ -416,7 +431,7 @@ export function useStudio(ports: StudioPorts): StudioApi {
   const exportBackup = useCallback(async () => {
     const snapshot = stateRef.current
     if (isEmptyDraft(snapshot)) throw new Error('还没有可备份的草稿。')
-    const backup = await encodeDraftBackup(captureDraft(snapshot, ownedObjectUrls.current, currentDraftName()))
+    const backup = await encodeDraftBackup(captureDraft({ ...snapshot, liveLink: null }, ownedObjectUrls.current, currentDraftName()))
     downloadDraftBackup(backup)
   }, [currentDraftName])
 
@@ -559,10 +574,10 @@ export function useStudio(ports: StudioPorts): StudioApi {
     }
     const { platform } = snapshot
     const current = selectActiveDocument(snapshot)
+    const blocked = selectTemplateBlockReason(snapshot)
+    if (blocked) return blocked
     if (replacingDraft.current || !snapshot.report || snapshot.typesetFailure || selectCopyBlockReason(snapshot) ||
       !current || !hasCopyableBody(current)) return '当前成稿不能换版。请先生成当前平台可复制的正文。'
-    const conflict = selectTemplateEditConflict(snapshot)
-    if (conflict) return conflict
     try {
       const templates = { ...snapshot.platformTemplates, [platform]: template }
       const patch = snapshot.bodyPatches[platform]
@@ -588,6 +603,7 @@ export function useStudio(ports: StudioPorts): StudioApi {
             platforms: [platform],
             markdown: portableBody,
             currentHtml: current.html,
+            keepDraftImages: true,
             platformTemplates,
             ports,
           })
@@ -598,12 +614,11 @@ export function useStudio(ports: StudioPorts): StudioApi {
           if (!hasCopyableBody(outcome.document)) throw new Error('没有生成可复制正文。')
           return outcome.document
         }
-        if (!synced && !canRestyleProjectedBody(current.html, render(snapshot.platformTemplates).html, patch.baseline.html, snapshot.boundAssets)) {
-          return '换版无法保留当前正文的部分格式或结构，已保留成稿。请撤销相关改动后再试。'
-        }
         const styledDocument = render(templates)
+        // 同步补丁的正文来自 Markdown，文字必须一致；手改补丁由投影保证文字，
+        // 图片的 alt 文本等差异不应阻断换版。
         if (synced && styledDocument.plainText !== patch.plainText) {
-          return '换版会改变正文文字，已保留当前成稿。请核对源稿后再试。'
+          return '换版会改变正文文字，已保留成稿。请撤销相关改动后再试。'
         }
         const nextPatch: BodyPatch = {
           html: styledDocument.html,
@@ -632,10 +647,12 @@ export function useStudio(ports: StudioPorts): StudioApi {
       const prepared = studioReducer(snapshot, event)
       const candidate = prepared === snapshot ? null : selectActiveDocument(prepared)
       if (!candidate) return '没有生成试排稿，当前成稿已保留。'
-      setTemplateTrial({ template, snapshot, event, document: candidate })
+      const link = snapshot.liveLink
+      setTemplateTrial({ template, snapshot, event, document: candidate, warning: selectTemplateEditWarning(snapshot),
+        followCount: link?.followTemplate && link.source === platform ? link.targets.length : undefined })
       return null
     } catch (error) {
-      return `未切换模板，当前成稿已保留。请重试：${reasonOf(error)}`
+      return `未切换模板，当前成稿已保留。${reasonOf(error)}`
     }
   }, [ports])
 
@@ -755,7 +772,7 @@ export function useStudio(ports: StudioPorts): StudioApi {
     async (kind: CopyKind, previewWarnings: readonly CompatWarning[]) => {
       const snapshot = stateRef.current
       const document = selectActiveDocument(snapshot)
-      if (!document || selectCopyBlockReason(snapshot) !== null) return
+      if (!document || selectCopyBlockReason(snapshot, kind) !== null) return
       const platform = snapshot.platform
       const payload = kind === 'title'
         ? document.title === null ? null : { html: `<p>${escapeHtml(document.title)}</p>`, plainText: document.title }
@@ -801,7 +818,7 @@ export function useStudio(ports: StudioPorts): StudioApi {
         const current = stateRef.current
         return request === copyRequest.current && current.revision === snapshot.revision &&
           current.report === snapshot.report && current.bodyPatches === snapshot.bodyPatches &&
-          current.titleOverrides === snapshot.titleOverrides && current.platform === platform && !current.typesetting
+          current.titleOverrides === snapshot.titleOverrides && current.platform === platform && selectCopyBlockReason(current, kind) === null
       }
       if (noticeTimer.current !== null) {
         window.clearTimeout(noticeTimer.current)
@@ -811,9 +828,13 @@ export function useStudio(ports: StudioPorts): StudioApi {
       dispatch({ type: 'copy/manual-dismissed' })
 
       try {
-        const result = await ports.copyRichText(platform === 'wechat' && kind === 'body'
-          ? { ...payload, html: wechatBodyClipboardHtml(payload.html) }
-          : payload)
+        let html = payload.html
+        if (kind === 'body' && /\bblob:/i.test(html)) {
+          html = await embedClipboardImages(html, ownedObjectUrls.current)
+          if (!isCurrent()) return
+        }
+        if (platform === 'wechat' && kind === 'body') html = wechatBodyClipboardHtml(html)
+        const result = await ports.copyRichText({ ...payload, html })
         if (!isCurrent()) return
         if (result.ok) {
           dispatch({ type: 'copy/succeeded', kind, platform, mode: result.mode })
@@ -880,7 +901,7 @@ export function useStudio(ports: StudioPorts): StudioApi {
   }, [runTypeset])
 
   const platform = platformOf(state.platform)
-  const document = selectActiveDocument(state)
+  const document = selectPreviewDocument(state)
   const activeCapabilities = platform.capabilities
   // 兼容性提示跟着当前成稿实时重算：编辑后删掉的链接、表格不只留在旧快照里。
   // 成稿文字用字符串比较即可，计算只在 html、警告或平台变化时发生。
@@ -916,7 +937,7 @@ export function useStudio(ports: StudioPorts): StudioApi {
   const copyBlockReason = sharedCopyBlockReason ?? (document && !hasCopyableBody(document)
     ? '这篇稿子没有可复制的正文；请在当前成稿中补充正文。'
     : null)
-  const titleBlockReason = sharedCopyBlockReason ?? (document?.title === null
+  const titleBlockReason = selectCopyBlockReason(state, 'title') ?? (document?.title === null
     ? '这篇稿子没有标题；请在当前成稿中填写标题。'
     : null)
   const remoteImages = imageSources.filter(isRemoteSource)
@@ -976,6 +997,9 @@ export function useStudio(ports: StudioPorts): StudioApi {
     patchBlockReason: selectPatchBlockReason(state),
     discardPatch,
     setLiveLinkTargets,
+    retryLiveLink: retryLiveTargets,
+    notice: state.notice,
+    dismissNotice,
     runTypeset,
     importFiles,
     copy,

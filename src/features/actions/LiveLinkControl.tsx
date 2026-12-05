@@ -7,14 +7,14 @@ interface LiveLinkProps {
   readonly platforms: readonly PlatformDefinition[]
   readonly available: readonly PlatformId[]
   readonly link: LiveLink | null
-  readonly onSave: (targets: readonly PlatformId[]) => string | null
+  readonly onSave: (targets: readonly PlatformId[], followTemplate: boolean) => string | null
 }
 
 export function LiveLinkControl({ platform, platforms, available, link, onSave }: LiveLinkProps) {
   const [open, setOpen] = useState(false)
   const trigger = useRef<HTMLButtonElement>(null)
   const source = platforms.find(({ id }) => id === link?.source) ?? platform
-  const label = !link ? '实时联动' : source.id === platform.id ? `联动中 · ${link.targets.length} 个平台`
+  const label = !link ? '实时联动' : source.id === platform.id ? `联动中 · ${link.targets.length} 个平台${link.stale || link.unsynced.length ? ' · 待同步' : ''}`
     : link.targets.includes(platform.id) ? `跟随${source.shortName}` : '管理联动'
 
   return (
@@ -40,6 +40,7 @@ function LiveLinkDialog({ source, platforms, available, link, onSave, onClose }:
   const dialog = useRef<HTMLDialogElement>(null)
   const firstChoice = useRef<HTMLInputElement>(null)
   const [targets, setTargets] = useState<readonly PlatformId[]>(link?.targets ?? [])
+  const [followTemplate, setFollowTemplate] = useState(link?.followTemplate === true)
   const [error, setError] = useState<string | null>(null)
   const options = platforms.filter(({ id }) => id !== source.id)
   const firstAvailable = options.find(({ id }) => available.includes(id))?.id
@@ -54,7 +55,7 @@ function LiveLinkDialog({ source, platforms, available, link, onSave, onClose }:
     onClose()
   }
   function save(selection: readonly PlatformId[]) {
-    const failure = onSave(selection)
+    const failure = onSave(selection, followTemplate)
     if (failure) setError(failure)
     else close()
   }
@@ -83,10 +84,14 @@ function LiveLinkDialog({ source, platforms, available, link, onSave, onClose }:
             </label>
           ))}
         </fieldset>
+        <label className="live-link-dialog__choice">
+          <input type="checkbox" checked={followTemplate} onChange={(event) => setFollowTemplate(event.currentTarget.checked)} />
+          <span>跟随来源模板</span>
+        </label>
         <p className="live-link-dialog__scope" role="status">{newlySelected > 0
           ? `确认后将替换新选中 ${newlySelected} 个平台的标题和正文，包括已有改动。`
           : targets.length === 0 ? '请至少勾选一个平台。' : `已选 ${targets.length} 个平台；取消勾选会保留该平台最后一次同步的版本。`}</p>
-        <p>字体、字号按目标平台模板排版。手动编辑目标草稿，会停止该平台的跟随。</p>
+        <p>{followTemplate ? '确认后，所选平台会使用来源当前的模板，并跟随之后应用的模板。' : '各平台使用自己的模板。'} 手动编辑目标草稿会停止该平台的跟随。</p>
         {error ? <p className="live-link-note" role="alert">{error}</p> : null}
         <div className="live-link-dialog__actions">
           {link ? <button className="btn btn--ghost" type="button" onClick={() => save([])}>停止联动</button> : null}

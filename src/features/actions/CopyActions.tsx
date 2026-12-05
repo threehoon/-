@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react'
 import type { PlatformDefinition } from '@/core/types'
 import { Icon } from '@/components/Icon'
-import type { CopyKind, CopyNotice, ManualCopy } from '@/app/studio-state'
+import type { CopyKind, CopyNotice, LiveLink, ManualCopy, StudioNotice } from '@/app/studio-state'
 import { PublishLinks } from './PublishLinks'
 
 const COPY_BLOCK_REASON_ID = 'copy-block-reason'
@@ -70,7 +70,10 @@ export interface CopyActionsProps {
   readonly focusAction?: ReactNode
   readonly templateAction?: ReactNode
   readonly linkAction?: ReactNode
-  readonly linkError?: string | null
+  readonly link?: LiveLink | null
+  readonly onRetryLink?: () => void
+  readonly notice?: StudioNotice | null
+  readonly onDismissNotice?: () => void
   readonly focused?: boolean
   readonly draftStatus?: ReactNode
   readonly onDismissManual: () => void
@@ -89,7 +92,10 @@ export function CopyActions({
   focusAction,
   templateAction,
   linkAction,
-  linkError,
+  link,
+  onRetryLink,
+  notice,
+  onDismissNotice,
   focused = false,
   draftStatus,
   onDismissManual,
@@ -98,6 +104,9 @@ export function CopyActions({
   const reason = copyBlockReason ?? titleBlockReason
   const separateTitleReason = copyBlockReason !== null && titleBlockReason !== null && copyBlockReason !== titleBlockReason
   const copied = copyNotice?.platform === platform.id ? copyNotice : null
+  const targetPending = link?.unsynced.includes(platform.id) === true
+  const linkError = link?.source === platform.id ? link.error
+    : targetPending ? link?.pending?.[platform.id]?.reason ?? link?.error ?? null : null
   return (
     <div className="action-bar" data-copy-ready={copyBlockReason === null || titleBlockReason === null}>
       <div className="action-bar__buttons">
@@ -159,12 +168,34 @@ export function CopyActions({
         </div>
       </div>
 
-      {linkError ? <p className="live-link-note" role="alert">{linkError}</p> : null}
+      {notice ? (
+        <div className="action-bar__notice" role="status">
+          <span>{notice.message}</span>
+          {onDismissNotice ? (
+            <button className="btn btn--ghost" type="button" onClick={onDismissNotice}>知道了</button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {link && (link.source === platform.id || link.targets.includes(platform.id)) ? (
+        <div className="action-bar__link-status">
+          {linkError !== null ? (
+            <p className="live-link-note" role="alert">{linkError}</p>
+          ) : link.stale ? (
+            <p className="live-link-note">{`源稿已更新，重新排版后自动同步到 ${link.targets.length} 个平台。`}</p>
+          ) : targetPending ? (
+            <p className="live-link-note">这个平台还没同步到最新正文。</p>
+          ) : null}
+          {!link.stale && (linkError !== null || targetPending) && onRetryLink ? (
+            <button className="btn btn--ghost live-link-note__retry" type="button" onClick={onRetryLink}>重新同步</button>
+          ) : null}
+        </div>
+      ) : null}
 
       {reason === null ? null : (
         <p className="action-bar__reason" id={COPY_BLOCK_REASON_ID}>
           <Icon name="info" className="action-bar__reason-icon" />
-          复制已禁用：{reason}
+          {titleBlockReason === null ? '正文复制已禁用' : '复制已禁用'}：{reason}
         </p>
       )}
 

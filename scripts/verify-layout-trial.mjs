@@ -205,13 +205,113 @@ try {
   await page.keyboard.insertText('仅保留在公众号的手改正文。')
   await button('完成编辑').click()
   await picker.click()
-  assert(await choice('观点蓝调').isDisabled(), '不可换版的手改正文不能进入试排')
+  assert(!(await choice('观点蓝调').isDisabled()), '手改正文仍可进入试排')
+  await choice('观点蓝调').click()
+  await page.locator('.template-trial__warning').filter({ hasText: '手动正文改动' }).waitFor()
+  await page.getByRole('button', { name: '取消试排' }).click()
   await assertNoTrial()
+  assert.equal(await picker.getAttribute('aria-label'), '排版模板：杂志长文')
   await page.keyboard.press('Escape')
   assert.match((await copiedBody()).text, /仅保留在公众号的手改正文/u)
   assert.equal(await picker.getAttribute('aria-label'), '排版模板：杂志长文')
   assert.deepEqual(errors, [])
-  console.log(`当前稿试排：真实源稿样式、富文本/纯文本复制、取消、应用、平台切换、重新排版、换稿及手改保护通过（Chromium ${browser.version()}）`)
+  console.log(`当前稿试排：真实源稿样式、富文本/纯文本复制、取消、应用、平台切换、重新排版、换稿及手改试排通过（Chromium ${browser.version()}）`)
+
+  const imageTitle = '图片兼容边界'
+  const imageMarkdown = `# ${imageTitle}\n\n手改之前。\n\n![本地配图](cover.png)\n\n稿尾。`
+  const replacementParagraph = '右侧手改保留。'
+  const bindCover = async (label, width, color) => {
+    const buffer = Buffer.from(await page.evaluate(({ width, color }) => {
+      const canvas = document.createElement('canvas')
+      canvas.width = width
+      canvas.height = 60
+      const drawing = canvas.getContext('2d')
+      drawing.fillStyle = color
+      drawing.fillRect(0, 0, width, 60)
+      return canvas.toDataURL('image/png').split(',')[1]
+    }, { width, color }), 'base64')
+    const choosing = page.waitForEvent('filechooser')
+    await button(label).click()
+    await (await choosing).setFiles({ name: 'cover.png', mimeType: 'image/png', buffer })
+    await page.locator('.assets__notice').filter({ hasText: '已配对 cover.png' }).waitFor()
+  }
+  const coverSize = (scope) => scope.getByAltText('本地配图').evaluate(async (image) => {
+    await image.decode()
+    return [image.naturalWidth, image.naturalHeight]
+  })
+  const checkKeptCover = async (scope) => {
+    assert.deepEqual(await coverSize(scope), [120, 60])
+    assert.deepEqual(await scope.locator('p, img').evaluateAll((elements) => elements.map((element) =>
+      element.tagName === 'IMG' ? element.getAttribute('alt') : element.textContent)),
+    [replacementParagraph, '本地配图', '稿尾。'])
+  }
+  const checkCopiedCover = async () => {
+    const copy = await copiedBody()
+    assert(copy.text.includes(replacementParagraph) && copy.text.includes('稿尾。'))
+    const copiedImage = await page.evaluate(async (html) => {
+      const src = new DOMParser().parseFromString(html, 'text/html').querySelector('img[alt="本地配图"]')?.getAttribute('src')
+      if (!src?.startsWith('data:image/png;')) return null
+      const image = new Image()
+      image.src = src
+      await image.decode()
+      const canvas = document.createElement('canvas')
+      const drawing = canvas.getContext('2d')
+      drawing.drawImage(image, 0, 0)
+      return [image.naturalWidth, image.naturalHeight, ...drawing.getImageData(0, 0, 1, 1).data]
+    }, copy.html)
+    assert.deepEqual(copiedImage, [120, 60, 57, 123, 174, 255])
+  }
+
+  await saveDraft(title)
+  for (const change of ['取消配对', '更换文件']) {
+    await library.click()
+    await button('新建草稿').click()
+    await page.waitForFunction(() => document.querySelector('#source-markdown')?.value === '')
+    await source.fill(imageMarkdown)
+    await bindCover('选择文件', 120, '#397bae')
+    await layout()
+    await wechat.click()
+    await button('编辑正文').click()
+    await article.locator('p').first().evaluate((node) => {
+      node.closest('[contenteditable]').focus()
+      const range = document.createRange()
+      range.selectNodeContents(node)
+      getSelection().removeAllRanges()
+      getSelection().addRange(range)
+    })
+    await page.keyboard.insertText(replacementParagraph)
+    await button('完成编辑').click()
+    if (change === '取消配对') await button('取消配对').click()
+    else await bindCover('更换文件', 240, '#167d72')
+    await layout()
+    await checkKeptCover(article)
+    if (change === '更换文件') {
+      await toutiao.click()
+      assert.deepEqual(await coverSize(article), [240, 60])
+      await wechat.click()
+    }
+
+    await picker.click()
+    await choice('暖纸手记').click()
+    await checkKeptCover(trial.locator('.article'))
+    await checkCopiedCover()
+    await cancel.click()
+    await checkKeptCover(article)
+    await picker.click()
+    await choice('暖纸手记').click()
+    await apply.click()
+    assert.equal(await picker.getAttribute('aria-label'), '排版模板：暖纸手记')
+    await checkKeptCover(article)
+    await checkCopiedCover()
+    await saveDraft(`${imageTitle}（${change}）`)
+    await page.reload()
+    await page.locator('.draft-status[data-state="saved"]').waitFor()
+    assert.equal(await picker.getAttribute('aria-label'), '排版模板：暖纸手记')
+    await checkKeptCover(article)
+    await checkCopiedCover()
+    console.log(`图片兼容边界：${change}后试排、取消、应用及保存重开，手改文字、稿尾和剪贴板中的 120×60 原图均保留。`)
+  }
+  assert.deepEqual(errors, [])
 } finally {
   await browser.close()
 }

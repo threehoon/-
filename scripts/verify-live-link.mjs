@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
-import { mkdir } from 'node:fs/promises'
+import { mkdir, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { chromium } from 'playwright-core'
 
@@ -12,6 +12,224 @@ const browser = await chromium.launch({ executablePath, headless: true })
 const headingText = '联动里的二级标题'
 const markdown = `# 原稿标题\n\n排版工作台样稿。\n\n${headingText}\n\n请参考[政策说明](https://www.gov.cn/)。\n\n|项目|内容|\n|---|---|\n|甲|乙|`
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Wl2n3sAAAAASUVORK5CYII=', 'base64')
+
+async function verifyEditedTableColumns() {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: 'zh-CN' })
+  try {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: new URL(target).origin })
+    const page = await context.newPage()
+    page.setDefaultTimeout(5000)
+    const button = (name, scope = page) => scope.getByRole('button', { name, exact: true })
+    const tab = (platform) => page.locator(`#platform-tab-${platform}`)
+    const article = page.locator('#platform-article')
+    const sample = '# 表格边界复测\n\n| 代码 | 备注 |\n| --- | --- |\n| `old` | 第二列保留 |\n\n稿尾保持。'
+    const code = 'a\\|b'
+    await page.goto(target)
+    await page.locator('.workspace[aria-busy="false"]').waitFor()
+    await page.locator('#source-markdown').fill(sample)
+    await button('一键排版').click()
+    await button('实时联动').click()
+    const link = page.getByRole('dialog', { name: '实时联动' })
+    for (const name of ['知乎', '头条号', '百家号', '跟随来源模板']) {
+      await link.getByRole('checkbox', { name, exact: true }).check()
+    }
+    await button('开始联动', link).click()
+    await button('编辑正文').click()
+    await article.locator('td code').evaluate((node) => {
+      node.closest('[contenteditable]').focus()
+      const range = document.createRange()
+      range.selectNodeContents(node)
+      getSelection().removeAllRanges()
+      getSelection().addRange(range)
+    })
+    await page.keyboard.insertText(code)
+    await button('完成编辑').click()
+
+    const checkOutputs = async () => {
+      for (const platform of ['wechat', 'zhihu', 'toutiao', 'baijiahao']) {
+        await tab(platform).click()
+        const keepsTable = platform === 'wechat' || platform === 'zhihu'
+        const preview = await article.innerText()
+        assert.equal(await article.locator('table').count(), keepsTable ? 1 : 0)
+        assert(preview.includes('稿尾保持。'))
+        if (keepsTable) {
+          assert.deepEqual(await article.locator('td').allTextContents(), [code, '第二列保留'])
+          assert.equal(await article.locator('td code').textContent(), code)
+        } else {
+          assert(preview.includes(`代码：${code}`) && preview.includes('备注：第二列保留'))
+          assert(!preview.includes('第3列'))
+        }
+        assert.equal(await page.locator('.action-bar__link-status [role="alert"]').count(), 0)
+        if (platform === 'baijiahao') page.once('dialog', (dialog) => dialog.accept())
+        await page.evaluate(() => navigator.clipboard.writeText('等待表格正文复制'))
+        await button('复制正文').click()
+        await page.waitForFunction(async () => (await navigator.clipboard.read()).some((item) => item.types.includes('text/html')))
+        const copied = await page.evaluate(async () => {
+          const item = (await navigator.clipboard.read()).find((value) => value.types.includes('text/html'))
+          const html = await (await item.getType('text/html')).text()
+          const body = new DOMParser().parseFromString(html, 'text/html').body
+          return {
+            cells: Array.from(body.querySelectorAll('td'), (td) => td.textContent),
+            code: body.querySelector('code')?.textContent,
+            text: await (await item.getType('text/plain')).text(),
+          }
+        })
+        assert.deepEqual(copied.cells, keepsTable ? [code, '第二列保留'] : [])
+        assert.equal(copied.code, code)
+        assert(copied.text.includes(code) && copied.text.includes('稿尾保持。'))
+        if (!keepsTable) assert(copied.text.includes(`代码：${code}\n备注：第二列保留`))
+      }
+    }
+
+    await checkOutputs()
+    await tab('wechat').click()
+    await page.getByRole('button', { name: /^排版模板：/u }).click()
+    await button('暖纸手记').click()
+    await page.getByRole('button', { name: /^应用到/u }).click()
+    await button('保存草稿').click()
+    const naming = page.getByRole('dialog', { name: '保存草稿' })
+    await button('保存', naming).click()
+    await page.locator('.draft-status[data-state="saved"]').waitFor()
+    await page.reload()
+    await page.locator('.draft-status[data-state="saved"]').waitFor()
+    await checkOutputs()
+    await button('排版模板：暖纸手记').waitFor()
+    await button('跟随公众号').waitFor()
+    console.log('表格边界复测：公众号和知乎保留两列及行内代码，头条号和百家号保留列名和值，换版及保存重开前后复制一致。')
+  } finally {
+    await context.close()
+  }
+}
+
+async function verifyPortableLinkedDraft() {
+  const studio = new URL(target)
+  const destination = new URL('/__test-linked-draft-paste', studio)
+  destination.hostname = studio.hostname === 'localhost' ? '127.0.0.1' : 'localhost'
+  const fixture = await readFile(new URL('../tests/fixtures/platform-paste.md', import.meta.url), 'utf8')
+  const firstImage = process.env.PASTE_FIXTURE_PNG ? await readFile(process.env.PASTE_FIXTURE_PNG) : png
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: 'zh-CN' })
+  const errors = []
+  try {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: studio.origin })
+    await context.route('**/*', (route) => {
+      const url = new URL(route.request().url())
+      if (url.href === destination.href) return route.fulfill({
+        contentType: 'text/html; charset=utf-8',
+        body: '<!doctype html><input id="title"><div id="body" contenteditable></div>',
+      })
+      return url.origin === studio.origin ? route.continue() : route.abort()
+    })
+    assert.notEqual(studio.origin, destination.origin)
+    const page = await context.newPage()
+    page.on('pageerror', (error) => errors.push(error.message))
+    page.setDefaultTimeout(6000)
+    const button = (name, scope = page) => scope.getByRole('button', { name, exact: true })
+    const tab = (id) => page.locator(`#platform-tab-${id}`)
+    const article = page.locator('#platform-article')
+    const title = page.locator('.article-title')
+    const currentImage = () => article.getByAltText('测试配图').evaluate(async (image) => {
+      await image.decode()
+      return [image.naturalWidth, image.naturalHeight]
+    })
+    const bind = async (label, buffer) => {
+      const selecting = page.waitForEvent('filechooser')
+      await button(label).click()
+      await (await selecting).setFiles({ name: 'platform-paste.png', mimeType: 'image/png', buffer })
+      await page.getByText(/已配对 images\/platform-paste\.png；重新排版后/u).waitFor()
+    }
+    const typeset = async () => {
+      await button('一键排版').click()
+      await page.locator('.status-chip[data-state="typeset"]').waitFor()
+    }
+    await page.goto(studio.href)
+    await page.locator('.workspace[aria-busy="false"]').waitFor()
+    await page.locator('#source-markdown').fill(fixture)
+    await bind('选择文件', firstImage)
+    await typeset()
+    const originalSize = await currentImage()
+    await button('实时联动').click()
+    const link = page.getByRole('dialog', { name: '实时联动' })
+    for (const name of ['头条号', '百家号', '跟随来源模板']) await link.getByRole('checkbox', { name, exact: true }).check()
+    await button('开始联动', link).click()
+    await page.locator('.wechat-templates > button').click()
+    await button('暖纸手记').click()
+    await page.getByRole('button', { name: /^应用到/u }).click()
+    await button('编辑正文').click()
+    const newTitle = '联动图文验收 1205（测试勿发）'
+    await page.getByRole('textbox', { name: '当前平台标题' }).fill(newTitle)
+    await article.locator('p').first().click()
+    await page.keyboard.insertText('联动复测更新。')
+    await button('完成编辑').click()
+    const replacement = await page.evaluate(() => {
+      const canvas = document.createElement('canvas')
+      canvas.width = 400
+      canvas.height = 200
+      const drawing = canvas.getContext('2d')
+      drawing.fillStyle = '#167d72'
+      drawing.fillRect(0, 0, canvas.width, canvas.height)
+      return canvas.toDataURL('image/png').split(',')[1]
+    })
+    await bind('更换文件', Buffer.from(replacement, 'base64'))
+    await typeset()
+    assert.equal(await title.textContent(), newTitle)
+    assert.match(await article.innerText(), /联动复测更新/u)
+    assert.deepEqual(await currentImage(), originalSize, '来源手改正文保留原图')
+    await button('保存草稿').click()
+    const naming = page.getByRole('dialog', { name: '保存草稿' })
+    await naming.getByRole('textbox', { name: '草稿名' }).fill(newTitle)
+    await button('保存', naming).click()
+    await page.locator('.draft-status[data-state="saved"]').waitFor()
+    await page.reload()
+    await page.locator('.draft-status[data-state="saved"]').waitFor()
+
+    const receiver = await context.newPage()
+    await receiver.goto(destination.href)
+    const pastedBody = receiver.locator('#body')
+    const pastedTitle = receiver.locator('#title')
+    const paste = process.platform === 'darwin' ? 'Meta+v' : 'Control+v'
+    for (const platform of ['toutiao', 'baijiahao']) {
+      await page.bringToFront()
+      await tab(platform).click()
+      await button('跟随公众号').waitFor()
+      await page.getByRole('button', { name: '排版模板：暖纸手记', exact: true }).waitFor()
+      assert.equal(await title.textContent(), newTitle)
+      assert.deepEqual(await currentImage(), [400, 200])
+      assert.equal(await button('撤销右侧改动').count(), 0)
+      if (platform === 'baijiahao') page.once('dialog', async (dialog) => {
+        assert.match(dialog.message(), /百家号兼容性提示/u)
+        await dialog.accept()
+      })
+      await button('复制正文').click()
+      await page.getByRole('status').filter({ hasText: '正文已复制' }).first().waitFor()
+      await receiver.bringToFront()
+      await pastedBody.fill('')
+      await pastedBody.press(paste)
+      const body = await pastedBody.innerText()
+      for (const text of ['联动复测更新', '项目：段落', '数量：2', '项目：图片', '数量：1', '最后一段']) assert(body.includes(text), `${platform}：${text}`)
+      assert(!body.includes(newTitle))
+      assert.equal(await pastedBody.locator('table').count(), 0)
+      assert.equal(await pastedBody.locator('ol li').count(), 2)
+      assert.equal(await pastedBody.locator('a[href]').count(), platform === 'toutiao' ? 1 : 0)
+      const image = await pastedBody.getByAltText('测试配图').evaluate(async (element) => {
+        await element.decode()
+        return [element.getAttribute('src').split(':')[0], element.naturalWidth, element.naturalHeight]
+      })
+      assert.deepEqual(image, ['data', 400, 200])
+      await page.bringToFront()
+      await button('复制标题').click()
+      await page.getByRole('status').filter({ hasText: '标题已复制' }).first().waitFor()
+      await receiver.bringToFront()
+      await pastedTitle.fill('')
+      await pastedTitle.press(paste)
+      assert.equal(await pastedTitle.inputValue(), newTitle)
+      assert.equal(await pastedBody.innerText(), body)
+      console.log(`${platform}：手改和模板在保存重开后保留，标题、正文、表格转换、列表、稿尾和 400×200 配图跨站粘贴通过。`)
+    }
+    assert.deepEqual(errors, [])
+  } finally {
+    await context.close()
+  }
+}
 
 try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, locale: 'zh-CN', reducedMotion: 'reduce' })
@@ -270,17 +488,88 @@ try {
     getSelection().collapse(node, node.childNodes.length)
   })
   await page.keyboard.insertText('补改。')
-  await page.getByRole('alert').filter({ hasText: '本次正文未同步' }).waitFor()
-  await shot('conversion-paused-1440')
   await tab('sohu').click()
   assert.notEqual(await previewTitle.textContent(), lastSohuTitle, '确认开启联动后先同步已有标题')
-  assert.doesNotMatch(await article.textContent(), /补改。/u)
+  assert.match(await article.textContent(), /补改。/u, '降级链接段落里的文字改动应直接投影到目标平台')
+  assert.equal(await page.getByRole('alert').count(), 0, '可以投影的改动不应报同步失败')
+  await shot('link-projected-1440')
   await saveDraft()
   await page.reload()
   await page.locator('.workspace[aria-busy="false"]').waitFor()
-  await button('实时联动').waitFor()
+  await page.getByRole('button', { name: /跟随百家/ }).waitFor()
+
+  const templateFollow = dialog.getByRole('checkbox', { name: '跟随来源模板' })
+  await button('跟随百家').click()
+  assert.equal(await templateFollow.isChecked(), false)
+  await templateFollow.check()
+  await button('更新联动', dialog).click()
+  assert.equal(await page.locator('.preview-canvas').getAttribute('data-article-template'), 'classic')
+  await tab('baijiahao').click()
+  const tryWarm = async () => {
+    await templateTrigger.click()
+    await templatePopover.getByRole('button', { name: /生活随笔/u }).click()
+    await templatePopover.getByRole('button', { name: '暖纸手记', exact: true }).click()
+  }
+  await tryWarm()
+  assert.match(await page.locator('.template-trial').textContent(), /1 个跟随平台也会换版/u)
+  await button('取消试排').click()
+  await tab('sohu').click()
+  assert.equal(await page.locator('.preview-canvas').getAttribute('data-article-template'), 'classic')
+  await tab('baijiahao').click()
+  await tryWarm()
+  await applyTemplate()
+  await tab('sohu').click()
+  assert.equal(await page.locator('.preview-canvas').getAttribute('data-article-template'), 'warm')
+  assert.equal(await article.locator('table').count(), 1)
+
+  await tab('baijiahao').click()
+  await edit()
+  const rewriteTableValue = async (from, to) => {
+    await article.locator('[data-uma-source-table]').first().evaluate((node, value) => {
+      node.closest('[contenteditable]').focus()
+      const text = [...node.childNodes].find((child) => child.nodeType === Node.TEXT_NODE && child.textContent.includes(value))
+      const index = text.textContent.indexOf(value)
+      const range = document.createRange()
+      range.setStart(text, index)
+      range.setEnd(text, index + value.length)
+      getSelection().removeAllRanges()
+      getSelection().addRange(range)
+    }, from)
+    await page.keyboard.insertText(to)
+  }
+  await rewriteTableValue('甲', '丙')
+  await editOpening('表格待同步时的普通段落。')
+  await title.fill('表格待同步时的新标题')
+  await tab('sohu').click()
+  assert.match(await article.textContent(), /表格待同步时的普通段落/u)
+  assert.equal(await article.locator('td').first().textContent(), '甲')
+  assert.equal(await previewTitle.textContent(), '表格待同步时的新标题')
+  assert.match(await page.locator('.action-bar__link-status [role="alert"]').textContent(), /表格 .+ 有改动无法同步/u)
+  assert(await button('复制正文').isDisabled())
+  assert(await button('复制标题').isEnabled())
+  await saveDraft()
+  await page.reload()
+  await page.locator('.workspace[aria-busy="false"]').waitFor()
+  await button('跟随百家').click()
+  assert(await templateFollow.isChecked())
+  await button('取消', dialog).click()
+  assert(await button('复制正文').isDisabled())
+  assert.match(await article.textContent(), /表格待同步时的普通段落/u)
+  await tab('baijiahao').click()
+  await edit()
+  await rewriteTableValue('丙', '甲')
+  await tab('sohu').click()
+  assert(await button('复制正文').isEnabled())
+  assert.match(await article.textContent(), /表格待同步时的普通段落/u)
+  assert.equal(await page.locator('.action-bar__link-status [role="alert"]').count(), 0)
+  await button('跟随百家').click()
+  await templateFollow.uncheck()
+  await button('更新联动', dialog).click()
+  assert.equal(await page.locator('.preview-canvas').getAttribute('data-article-template'), 'warm')
   assert.deepEqual(errors, [])
-  process.stdout.write(`Chrome ${browser.version()}：平台多选、兼容降级、专注编辑、插图、停止与刷新均通过\n`)
+  process.stdout.write(`Chrome ${browser.version()}：平台多选、兼容降级、专注编辑、插图、部分同步预览、模板跟随与刷新均通过\n`)
+  await verifyEditedTableColumns()
+  await verifyPortableLinkedDraft()
 } finally {
   await browser.close()
 }

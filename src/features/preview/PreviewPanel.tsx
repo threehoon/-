@@ -244,6 +244,8 @@ export function PreviewPanel({
             key={templateTrial.template}
             platform={platform.name}
             template={templateTrial.template}
+            warning={templateTrial.warning}
+            followCount={templateTrial.followCount}
             applied={template}
             onCancel={onCancelTemplateTrial}
             onApply={onApplyTemplateTrial}
@@ -422,7 +424,7 @@ export function PreviewPanel({
       onEdit={canEdit ? onBodyEdit : undefined}
       onImageError={onImageError}
       hasPlatformEdits={hasPlatformEdits}
-      onDiscard={status === 'typesetting' || !onDiscard ? undefined : () => {
+      onDiscard={status === 'typesetting' || patchBlockReason !== null || !onDiscard ? undefined : () => {
         onDiscard()
         setCheckReset((previous) => previous + 1)
       }}
@@ -434,10 +436,12 @@ export function PreviewPanel({
   )
 }
 
-function TemplateTrialNotice({ platform, template, applied, onCancel, onApply, onFinished }: {
+function TemplateTrialNotice({ platform, template, applied, warning, followCount, onCancel, onApply, onFinished }: {
   readonly platform: string
   readonly template: WechatTemplateId
   readonly applied?: WechatTemplateId
+  readonly warning?: string | null
+  readonly followCount?: number
   readonly onCancel?: () => void
   readonly onApply?: () => string | null
   readonly onFinished?: () => void
@@ -452,7 +456,8 @@ function TemplateTrialNotice({ platform, template, applied, onCancel, onApply, o
     <section className="template-trial" aria-labelledby={id}>
       <div className="template-trial__summary">
         <h2 id={id} role="status">试排中 · {trialName}</h2>
-        <p>还未应用。复制正文仍使用「{appliedName}」。</p>
+        <p>还未应用。复制正文仍使用「{appliedName}」。{followCount ? `应用后，${followCount} 个跟随平台也会换版。` : ''}</p>
+        {warning ? <p className="template-trial__warning" role="status">{warning}</p> : null}
         {error ? <p className="template-trial__error" role="alert">{error}</p> : null}
       </div>
       <div className="template-trial__actions">

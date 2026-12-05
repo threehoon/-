@@ -10,6 +10,7 @@ export interface PlatformTabsProps {
   readonly failedIds: readonly PlatformId[]
   readonly panelId: string
   readonly publishProgress?: PublishProgress
+  readonly unsyncedIds?: readonly PlatformId[]
   readonly onSelect: (id: PlatformId) => void
 }
 
@@ -23,6 +24,7 @@ export function PlatformTabs({
   failedIds,
   panelId,
   publishProgress,
+  unsyncedIds,
   onSelect,
 }: PlatformTabsProps) {
   const buttons = useRef<Array<HTMLButtonElement | null>>([])
@@ -70,6 +72,7 @@ export function PlatformTabs({
       {platforms.map((platform, index) => {
         const selected = platform.id === activeId
         const failed = failedIds.includes(platform.id)
+        const unsynced = !failed && (unsyncedIds?.includes(platform.id) ?? false)
         const progress = publishProgress?.[platform.id]
         return (
           <button
@@ -105,6 +108,11 @@ export function PlatformTabs({
               <span className="platform-tab__flag">
                 <span className="platform-tab__flag-mark" aria-hidden="true" />
                 排版失败
+              </span>
+            ) : null}
+            {unsynced ? (
+              <span className="platform-tab__flag" data-tone="link">
+                待同步
               </span>
             ) : null}
           </button>

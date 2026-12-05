@@ -2,6 +2,7 @@ import { compactUrl, inspectImageSource, inspectUrl } from '../security/policy'
 import {
   CODE_SOURCE_ATTR, FORMAT_SOURCE_ATTR, IMAGE_SOURCE_ATTR, TABLE_SOURCE_ATTR, TITLE_SOURCE_ATTR,
 } from '../render/source-markers'
+import { encodePortableTableCode } from './portable-table-code'
 
 const BLOCKS = new Set(['p', 'div', 'section', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote', 'ul', 'ol', 'pre', 'hr', 'table'])
 const INLINE = new Set(['a', 'b', 'strong', 'i', 'em', 's', 'strike', 'del', 'u', 'mark', 'span', 'font', 'code', 'br', 'img'])
@@ -27,11 +28,15 @@ export function inlineFormats(element: HTMLElement): ReadonlySet<string> {
   return formats
 }
 
-function text(value: string): string {
+export function escapeMarkdownText(value: string): string {
   return value.replace(/\u00a0/g, ' ')
     .replace(/([\\`*_~[\]<>])/g, '\\$1')
     .replace(/&(?=(?:#[\da-fxX]+|[a-z]{2,32});)/gi, '&amp;')
     .replace(/([+=])(?=\1)/g, '\\$1')
+}
+
+function text(value: string): string {
+  return escapeMarkdownText(value)
 }
 
 function escapeBlockPrefix(value: string): string {
@@ -98,6 +103,8 @@ export interface EditSerializer {
   readonly serialize: (nodes: readonly Node[]) => string
 }
 
+export class TableDraftProjectionError extends Error {}
+
 export function isLinkedInlineImage(src: string): boolean {
   return /^data:image\/(?:png|jpeg|webp|gif|avif);base64,[A-Za-z0-9+/]+=*$/i.test(src)
 }
@@ -131,12 +138,12 @@ export function createEditSerializer(baseline: DocumentFragment, assets: Readonl
     return `![${text(element.getAttribute('alt') ?? '').replace(/\r?\n/g, ' ')}](${destination(path, element.getAttribute(TITLE_SOURCE_ATTR))})`
   }
 
-  function render(nodes: readonly Node[], preserveSourceFormats: boolean, depth = 0): string {
+  function render(nodes: readonly Node[], preserveSourceFormats: boolean, depth = 0, inTable = false): string {
     if (depth > INDENT_LIMIT) throw new Error('修改的正文结构嵌套太深，请在左侧编辑。')
     const blocks: string[] = []
     let inline: Node[] = []
     const flush = () => {
-      const paragraph = renderInlineRun(inline, preserveSourceFormats, depth + 1).trim()
+      const paragraph = renderInlineRun(inline, preserveSourceFormats, depth + 1, inTable).trim()
       if (paragraph) blocks.push(escapeBlockPrefix(paragraph))
       inline = []
     }
@@ -144,7 +151,7 @@ export function createEditSerializer(baseline: DocumentFragment, assets: Readonl
       const element = editableElement(node)
       if (element && BLOCKS.has(element.localName)) {
         flush()
-        const block = renderBlock(element, preserveSourceFormats, depth + 1)
+        const block = renderBlock(element, preserveSourceFormats, depth + 1, inTable)
         if (block) blocks.push(block)
       } else {
         inline.push(node)
@@ -154,7 +161,7 @@ export function createEditSerializer(baseline: DocumentFragment, assets: Readonl
     return blocks.join('\n\n')
   }
 
-  function renderInlineRun(nodes: readonly Node[], preserve: boolean, depth: number): string {
+  function renderInlineRun(nodes: readonly Node[], preserve: boolean, depth: number, inTable: boolean): string {
     if (depth > INDENT_LIMIT && nodes.length > 0) throw new Error('修改的正文结构嵌套太深，请在左侧编辑。')
     let result = ''
     for (let index = 0; index < nodes.length; ) {
@@ -165,19 +172,19 @@ export function createEditSerializer(baseline: DocumentFragment, assets: Readonl
         const key = markers.join(',')
         while (next < nodes.length && inlineRunMarkers(nodes[next], preserve).join(',') === key) next += 1
       }
-      if (next === index + 1) result += renderInline(node, preserve, depth)
+      if (next === index + 1) result += renderInline(node, preserve, depth, inTable)
       else {
         // Browser formatting often emits siblings like <strong>甲</strong><b>乙</b>.
         // One delimiter pair avoids a literal run of adjacent Markdown markers.
         const children = nodes.slice(index, next).flatMap((part) => Array.from(part.childNodes))
-        result += markers.reduce(wrap, renderInlineRun(children, preserve, depth + 1))
+        result += markers.reduce(wrap, renderInlineRun(children, preserve, depth + 1, inTable))
       }
       index = next
     }
     return result
   }
 
-  function renderInline(node: Node, preserve: boolean, depth: number): string {
+  function renderInline(node: Node, preserve: boolean, depth: number, inTable: boolean): string {
     if (depth > INDENT_LIMIT) throw new Error('修改的正文结构嵌套太深，请在左侧编辑。')
     if (node.nodeType === 3) return text(node.nodeValue ?? '')
     const element = editableElement(node)
@@ -192,18 +199,20 @@ export function createEditSerializer(baseline: DocumentFragment, assets: Readonl
     if (tag === 'code') {
       const value = codeText(element).replace(/\r?\n/g, ' ')
       if (!value) return ''
+      const encoded = inTable ? encodePortableTableCode(value) : null
+      if (encoded) return encoded
       const fence = fenceFor(value, 1)
       const padding = /^`|`$|^ .* $/.test(value) && /\S/.test(value) ? ' ' : ''
       return `${fence}${padding}${value}${padding}${fence}`
     }
-    const value = delimiters(element, preserve).reduce(wrap, renderInlineRun(Array.from(element.childNodes), preserve, depth + 1))
+    const value = delimiters(element, preserve).reduce(wrap, renderInlineRun(Array.from(element.childNodes), preserve, depth + 1, inTable))
     if (tag !== 'a' || !value.trim()) return value
     const verdict = inspectUrl(element.getAttribute('href') ?? '')
     if (!verdict.allowed) throw new Error('有链接地址不可用，请在左侧编辑或撤销该修改。')
     return `[${value}](${destination(verdict.url, element.getAttribute(TITLE_SOURCE_ATTR))})`
   }
 
-  function renderList(element: HTMLElement, preserve: boolean, depth: number): string {
+  function renderList(element: HTMLElement, preserve: boolean, depth: number, inTable: boolean): string {
     const items = Array.from(element.children)
     if (items.some((item) => !item.matches('li'))) throw new Error('列表结构已变化，请在左侧编辑这一处列表。')
     const ordered = element.localName === 'ol'
@@ -213,9 +222,9 @@ export function createEditSerializer(baseline: DocumentFragment, assets: Readonl
       const marker = ordered ? `${start + index}. ` : '- '
       const children = Array.from(item.childNodes)
       const nested = children.findIndex((node) => editableElement(node)?.matches('ol,ul'))
-      const direct = render(nested < 0 ? children : children.slice(0, nested), preserve, depth)
+      const direct = render(nested < 0 ? children : children.slice(0, nested), preserve, depth, inTable)
         .replace(/^\\\[([xX ])\\\](?=\s)/, '[$1]')
-      const rest = nested < 0 ? '' : render(children.slice(nested), preserve, depth)
+      const rest = nested < 0 ? '' : render(children.slice(nested), preserve, depth, inTable)
       const content = [direct, rest].filter(Boolean).join('\n')
       const [first = '', ...lines] = content.split('\n')
       return marker + first + (lines.length > 0 ? `\n${lines.map((line) => line ? ' '.repeat(marker.length) + line : '').join('\n')}` : '')
@@ -228,23 +237,23 @@ export function createEditSerializer(baseline: DocumentFragment, assets: Readonl
     const width = header.cells.length
     if (width === 0 || element.caption || [header, ...rows].some((row) => row.cells.length !== width
       || Array.from(row.cells).some((cell) => cell.rowSpan !== 1 || cell.colSpan !== 1))) {
-      throw new Error('表格有合并或不齐的单元格，请在左侧编辑这一处表格。')
+      throw new TableDraftProjectionError('表格有合并或不齐的单元格，请在左侧编辑这一处表格。')
     }
     const alignments = element.getAttribute(TABLE_SOURCE_ATTR)?.split(',') ?? []
     const line = (row: HTMLTableRowElement) => `| ${Array.from(row.cells, (cell) => {
-      const value = render(Array.from(cell.childNodes), preserve, depth)
-      if (value.includes('\n')) throw new Error('表格单元格包含多行，请在左侧编辑这一处表格。')
+      const value = render(Array.from(cell.childNodes), preserve, depth, true)
+      if (value.includes('\n')) throw new TableDraftProjectionError('表格单元格包含多行，请在左侧编辑这一处表格。')
       return value.replace(/\|/g, '\\|')
     }).join(' | ')} |`
     const separator = Array.from({ length: width }, (_, i) => ({ left: ':---', right: '---:', center: ':---:' })[alignments[i] as 'left' | 'right' | 'center'] ?? '---')
     return [line(header), `| ${separator.join(' | ')} |`, ...rows.map(line)].join('\n')
   }
 
-  function renderBlock(element: HTMLElement, preserve: boolean, depth: number): string {
+  function renderBlock(element: HTMLElement, preserve: boolean, depth: number, inTable: boolean): string {
     const tag = element.localName
     // `---` at the start of the source can be interpreted as YAML on retypeset.
     if (tag === 'hr') return '***'
-    if (tag === 'ul' || tag === 'ol') return renderList(element, preserve, depth)
+    if (tag === 'ul' || tag === 'ol') return renderList(element, preserve, depth, inTable)
     if (tag === 'table' && element instanceof HTMLTableElement) return renderTable(element, preserve, depth)
     if (tag === 'pre') {
       const value = codeText(element)
@@ -252,7 +261,7 @@ export function createEditSerializer(baseline: DocumentFragment, assets: Readonl
       const fence = fenceFor(value, 3, info.includes('`') ? '~' : '`')
       return `${fence}${info}\n${value}${value ? '\n' : ''}${fence}`
     }
-    const content = render(Array.from(element.childNodes), preserve, depth)
+    const content = render(Array.from(element.childNodes), preserve, depth, inTable)
     if (!content) return ''
     if (tag === 'blockquote') return content.split('\n').map((line) => line ? `> ${line}` : '>').join('\n')
     if (/^h[1-6]$/.test(tag)) {

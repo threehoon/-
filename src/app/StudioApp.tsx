@@ -5,7 +5,8 @@ import { DraftLibraryControl } from '@/app/DraftLibraryControl'
 import { SaveDraftButton, SaveNameDialog, UnsavedChangesDialog } from '@/app/DraftSaveControl'
 import type { CompatibilityLocation, CompatWarning, PlatformId, RenderedDocument } from '@/core/types'
 import type { StudioApi } from '@/app/use-studio'
-import { selectActiveTemplate, selectPlatformResult, selectTemplateEditConflict } from '@/app/studio-state'
+import { hasCopyableBody } from '@/app/use-studio'
+import { selectActiveTemplate, selectPlatformResult, selectTemplateBlockReason, selectTemplateEditWarning } from '@/app/studio-state'
 import { formatClock } from '@/app/text'
 import { Icon } from '@/components/Icon'
 import { CopyActions } from '@/features/actions/CopyActions'
@@ -180,8 +181,8 @@ export function StudioApp({ api }: { readonly api: StudioApi }) {
     window.addEventListener('keydown', cancelOnEscape, true)
     return () => window.removeEventListener('keydown', cancelOnEscape, true)
   }, [templateTrial, cancelTrialAndRestoreFocus])
-  const showTemplates = api.document !== null && api.copyBlockReason === null && state.typesetFailure === null
-  const templateConflict = selectTemplateEditConflict(state)
+  const showTemplates = api.document !== null && hasCopyableBody(api.document)
+  const templateWarning = selectTemplateEditWarning(state)
 
   function locateSource(location: CompatibilityLocation): boolean {
     const baselineMarkdown = state.typesetBaselines[platform.id]?.markdown
@@ -333,6 +334,7 @@ export function StudioApp({ api }: { readonly api: StudioApi }) {
               failedIds={failed}
               panelId={PANEL_ID}
               publishProgress={state.publishProgress}
+              unsyncedIds={state.liveLink?.stale ? state.liveLink.targets : state.liveLink?.unsynced ?? []}
               onSelect={api.selectPlatform}
             />
             {state.report !== null || Object.keys(state.publishProgress).length > 0 ? (
@@ -368,7 +370,8 @@ export function StudioApp({ api }: { readonly api: StudioApi }) {
                       selected={activeTemplate}
                       trying={templateTrial?.template}
                       triggerRef={templateTrigger}
-                      blocked={editing && !focused ? '先点「完成编辑」，再切换模板。' : templateBlockReason ?? templateConflict}
+                      blocked={editing && !focused ? '先点「完成编辑」，再切换模板。' : templateBlockReason ?? selectTemplateBlockReason(state)}
+                      warning={templateWarning}
                       onSelect={api.tryTemplate}
                     />
                   ) : null}
@@ -376,8 +379,10 @@ export function StudioApp({ api }: { readonly api: StudioApi }) {
                     <LiveLinkControl key={`${platform.id}:${state.generation}`} platform={platform} platforms={api.platforms}
                       available={api.succeededPlatforms} link={state.liveLink} onSave={api.setLiveLinkTargets} />
                   ) : null}
-                  linkError={state.liveLink && (state.liveLink.source === platform.id || state.liveLink.targets.includes(platform.id))
-                    ? state.liveLink.error : null}
+                  link={state.liveLink}
+                  onRetryLink={api.retryLiveLink}
+                  notice={state.notice}
+                  onDismissNotice={api.dismissNotice}
                   focused={focused}
                   draftStatus={focused ? draftNotice : undefined}
                   platform={platform}

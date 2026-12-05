@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { decodeDraftBackup, encodeDraftBackup } from './draft-backup'
-import { captureDraft, DRAFT_NAME_MAX, normalizeDraftName, type DraftSnapshot } from './draft-store'
+import { captureDraft, DRAFT_NAME_MAX, normalizeDraftName, restoreDraft, type DraftSnapshot } from './draft-store'
 import { createInitialState } from './studio-state'
 
 function snapshot(name?: string): DraftSnapshot {
@@ -40,5 +40,14 @@ describe('草稿名', () => {
   it('拒绝超长草稿名', async () => {
     await expect(encodeDraftBackup({ ...snapshot(), name: '稿'.repeat(DRAFT_NAME_MAX + 1) }))
       .rejects.toThrow('当前稿件含无法安全备份的正文格式或图片引用。')
+  })
+
+  it('从旧备份恢复时清除运行中的联动，同浏览器重开仍恢复联动', () => {
+    const initial = createInitialState({ markdown: '# 标题\n\n正文。', platform: 'wechat' })
+    const previous = captureDraft({ ...initial, liveLink: {
+      source: 'wechat', targets: ['toutiao'], followTemplate: true, stale: false, error: null, unsynced: [],
+    } }, new Map())
+    expect(restoreDraft(previous, initial, new Map(), true).liveLink).toBeNull()
+    expect(restoreDraft(previous, initial, new Map()).liveLink).toEqual(previous.state.liveLink)
   })
 })

@@ -828,12 +828,12 @@ describe('工作台整页流程', () => {
     act(() => { paragraph.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true })) })
     expect(templateChoice('清爽留白').disabled).toBe(false)
     changeBodyParagraph('专注手改后的正文。')
-    expect(templateChoice('清爽留白').disabled).toBe(true)
+    expect(templateChoice('清爽留白').disabled).toBe(false)
     expect(queryText('.wechat-templates__notice')).toContain('手动正文改动')
     expect(queryText('.article')).toBe('专注手改后的正文。')
   })
 
-  it('有平台专属样式时阻止换版，不丢弃正文', async () => {
+  it('有平台专属样式时允许试排换版，不丢弃正文', async () => {
     await editArticle()
     const article = container.querySelector<HTMLElement>('.article')
     const paragraph = article?.querySelector('p')
@@ -844,7 +844,7 @@ describe('工作台整页流程', () => {
     })
     const edited = article.innerHTML
     act(() => buttonByText('完成编辑').click())
-    expect(templateChoice('清爽留白').disabled).toBe(true)
+    expect(templateChoice('清爽留白').disabled).toBe(false)
     expect(queryText('.wechat-templates__notice')).toContain('手动正文改动')
     expect(article.innerHTML).toBe(edited)
   })
@@ -865,7 +865,10 @@ describe('工作台整页流程', () => {
     })
     expect(sourceDraft()).toBe(markdown)
     act(() => buttonByText('完成编辑').click())
-    expect(templateChoice('清爽留白').disabled).toBe(true)
+    expect(templateChoice('清爽留白').disabled).toBe(false)
+    expect(container.querySelector('.article h2')?.innerHTML).toBe('甲<br>乙')
+    act(() => templateChoice('杂志长文').click())
+    expect(queryText('.wechat-templates__notice[role="alert"]')).toContain('小标题')
     expect(container.querySelector('.article h2')?.innerHTML).toBe('甲<br>乙')
     act(() => buttonByText('撤销右侧改动').click())
     expect(container.querySelector('.article h2')?.textContent).toBe('甲 乙')
@@ -1082,7 +1085,7 @@ describe('工作台整页流程', () => {
     expect(copy).toHaveBeenCalledOnce()
   })
 
-  it('开启实时联动后，目标平台与可无损映射的来源平台均可切换模板，手动脱离后继续受保护', async () => {
+  it('开启实时联动后，目标平台与可无损映射的来源平台均可切换模板，手动脱离后仍可换版', async () => {
     const showModalDescriptor = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, 'showModal')
     const closeDescriptor = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, 'close')
     Object.defineProperty(HTMLDialogElement.prototype, 'showModal', {
@@ -1182,11 +1185,19 @@ describe('工作台整页流程', () => {
         styledParagraph.innerHTML = '<span style="font-size:26px">知乎换版后继续同步的正文。</span>'
         styledParagraph.dispatchEvent(new Event('input', { bubbles: true }))
       })
-      act(() => templateChoice('技术专栏').click())
-      expect(queryText('.wechat-templates__notice[role="alert"]')).toContain('无法保留当前正文')
-      expect(templateChoice('极简黑白').getAttribute('aria-pressed')).toBe('true')
-      expect(container.querySelector<HTMLElement>('.article p span')?.style.fontSize).toBe('26px')
       act(() => buttonByText('退出专注').click())
+      act(() => buttonByText('完成编辑').click())
+      act(() => templateChoice('技术专栏').click())
+      expect(container.querySelector('.template-trial')).not.toBeNull()
+      expect(queryText('.template-trial__warning')).toContain('手动正文改动')
+      expect(templateChoice('极简黑白').getAttribute('aria-pressed')).toBe('true')
+      act(() => {
+        const apply = container.querySelector<HTMLButtonElement>('.template-trial__actions .btn--primary')
+        if (!apply) throw new Error('找不到应用试排按钮')
+        apply.click()
+      })
+      expect(templateChoice('技术专栏').getAttribute('aria-pressed')).toBe('true')
+      expect(queryText('.article')).toContain('知乎换版后继续同步的正文。')
       act(() => document.getElementById('platform-tab-sohu')?.click())
 
       // 停止联动后，目标平台仍可继续换版
@@ -1208,7 +1219,7 @@ describe('工作台整页流程', () => {
         sohuEditor.dispatchEvent(new Event('input', { bubbles: true }))
       })
       act(() => buttonByText('完成编辑').click())
-      expect(templateChoice('操作手册').disabled).toBe(true)
+      expect(templateChoice('操作手册').disabled).toBe(false)
       expect(queryText('.wechat-templates__notice')).toContain('手动正文改动')
     } finally {
       if (showModalDescriptor) Object.defineProperty(HTMLDialogElement.prototype, 'showModal', showModalDescriptor)

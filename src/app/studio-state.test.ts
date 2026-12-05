@@ -5,7 +5,7 @@ import type {
   RenderFailure,
   TypesetReport,
 } from '@/core/types'
-import type { StudioEvent, StudioState } from './studio-state'
+import type { LiveLink, StudioEvent, StudioState } from './studio-state'
 import {
   createInitialState,
   isEmptyDraft,
@@ -17,7 +17,8 @@ import {
   selectCopyBlockReason,
   selectPlatformResult,
   selectPatchBlockReason,
-  selectTemplateEditConflict,
+  selectTemplateBlockReason,
+  selectTemplateEditWarning,
   selectStatus,
   selectSucceededPlatforms,
   studioReducer,
@@ -78,6 +79,15 @@ function typedState(): StudioState {
     { type: 'typeset/started' },
     { type: 'typeset/succeeded', report: okReport() },
   ])
+}
+
+function bodyPatchFixture() {
+  return {
+    html: '<p>同步正文</p>',
+    plainText: '同步正文',
+    baseline: { html: '<p>同步正文</p>', warnings: [] },
+    linkedMarkdown: '同步正文',
+  }
 }
 
 describe('工作台状态机 · 发稿进度', () => {
@@ -263,7 +273,8 @@ describe('工作台状态机 · 平台隔离', () => {
     expect(next.revision).toBe(before.revision)
     expect(selectActiveDocument(next)).toMatchObject({ title: '公众号新标题', plainText: '右侧改过' })
     expect(selectCopyBlockReason(next)).toBeNull()
-    expect(selectTemplateEditConflict(next)).toContain('手动正文改动')
+    expect(selectTemplateEditWarning(next)).toContain('手动正文改动')
+    expect(selectTemplateBlockReason(next)).toBeNull()
     const switched = studioReducer(next, { type: 'platform/changed', platform: 'toutiao' })
     expect(selectCopyBlockReason(switched)).toBeNull()
     expect(selectActiveDocument(switched)).toMatchObject({ title: null, plainText: '正文段落' })
@@ -286,7 +297,6 @@ describe('工作台状态机 · 平台隔离', () => {
     const toutiao = runEvents([bodyEdit(wechat), { type: 'platform/changed', platform: 'toutiao' }], wechat)
     const dirty = studioReducer(toutiao, bodyEdit(toutiao))
     const refreshed = runEvents([
-      { type: 'assets/bound', raw: 'cover.png', url: 'blob:cover' },
       { type: 'typeset/started' }, { type: 'typeset/succeeded', report: okReport() },
     ], dirty)
     expect(selectActiveDocument(refreshed)?.plainText).toBe('右侧改过')
@@ -503,15 +513,14 @@ describe('工作台状态机 · 平台切换', () => {
   })
 })
 
-describe('工作台状态机 · 联动与换版权限', () => {
-  it('同步联动补丁允许换版，脱离后的手动改动与非联动改动继续拦截', () => {
+describe('工作台状态机 · 联动与换版提示', () => {
+  const link = (overrides: Partial<LiveLink> = {}): LiveLink => ({
+    source: 'wechat', targets: ['toutiao'], error: null, stale: false, unsynced: [], ...overrides,
+  })
+
+  it('同步联动、脱离后的手改与非联动改动都只提示，不再直接禁用换版', () => {
     const base = typedState()
-    const syncedPatch = {
-      html: '<p>同步正文</p>',
-      plainText: '同步正文',
-      baseline: { html: '<p>同步正文</p>', warnings: [] },
-      linkedMarkdown: '同步正文',
-    }
+    const syncedPatch = bodyPatchFixture()
     const detachedPatch = {
       html: '<p>目标手动改动</p>',
       plainText: '目标手动改动',
@@ -533,12 +542,14 @@ describe('工作台状态机 · 联动与换版权限', () => {
       ...base,
       platform: 'toutiao',
       bodyPatches: { toutiao: syncedPatch },
-      liveLink: { source: 'wechat', targets: ['toutiao'], error: null },
+      liveLink: link(),
     }
-    expect(selectTemplateEditConflict(syncedActive)).toBeNull()
+    expect(selectTemplateEditWarning(syncedActive)).toBeNull()
+    expect(selectTemplateBlockReason(syncedActive)).toBeNull()
 
     const syncedStopped: StudioState = { ...syncedActive, liveLink: null }
-    expect(selectTemplateEditConflict(syncedStopped)).toBeNull()
+    expect(selectTemplateEditWarning(syncedStopped)).toBeNull()
+    expect(selectTemplateBlockReason(syncedStopped)).toBeNull()
 
     const detachedTarget: StudioState = {
       ...base,
@@ -546,51 +557,88 @@ describe('工作台状态机 · 联动与换版权限', () => {
       bodyPatches: { toutiao: detachedPatch },
       liveLink: null,
     }
-    expect(selectTemplateEditConflict(detachedTarget)).toContain('手动正文改动')
+    expect(selectTemplateEditWarning(detachedTarget)).toContain('手动正文改动')
+    expect(selectTemplateBlockReason(detachedTarget)).toBeNull()
 
     const nonLinkedManual: StudioState = {
       ...base,
       bodyPatches: { wechat: manualPatch },
       liveLink: null,
     }
-    expect(selectTemplateEditConflict(nonLinkedManual)).toContain('手动正文改动')
+    expect(selectTemplateEditWarning(nonLinkedManual)).toContain('手动正文改动')
+    expect(selectTemplateBlockReason(nonLinkedManual)).toBeNull()
   })
 
-  it('活动联动来源无报错时允许尝试换版，有转换错误时拦截', () => {
+  it('联动来源还有未同步改动时给出换版提醒', () => {
     const base = typedState()
     const sourcePatch = {
       html: '<p>来源编辑正文</p>',
       plainText: '来源编辑正文',
       baseline: { html: '<p>正文段落</p>', warnings: [] },
     }
-    const okSource: StudioState = {
-      ...base,
-      bodyPatches: { wechat: sourcePatch },
-      liveLink: { source: 'wechat', targets: ['toutiao'], error: null },
-    }
-    expect(selectTemplateEditConflict(okSource)).toBeNull()
+    const okSource: StudioState = { ...base, bodyPatches: { wechat: sourcePatch }, liveLink: link() }
+    expect(selectTemplateEditWarning(okSource)).toContain('手动正文改动')
 
-    const erroredSource: StudioState = {
-      ...okSource,
-      liveLink: { source: 'wechat', targets: ['toutiao'], error: '本次正文未同步' },
-    }
-    expect(selectTemplateEditConflict(erroredSource)).toContain('无法无损转换')
+    const erroredSource: StudioState = { ...okSource, liveLink: link({ error: '本次正文未同步' }) }
+    expect(selectTemplateEditWarning(erroredSource)).toContain('未同步')
   })
 
-  it('template/applied 携带 bodyPatch 时同时更新同步正文与基准稿并保留 liveLink', () => {
+  it('未同步的平台阻止复制与换版，但仍允许继续手改', () => {
     const base = typedState()
-    if (!base.report) throw new Error('测试需要先排版')
-    const syncedPatch = {
-      html: '<p>同步正文</p>',
-      plainText: '同步正文',
+    const patch = {
+      html: '<p>目标手动改动</p>',
+      plainText: '目标手动改动',
       baseline: { html: '<p>同步正文</p>', warnings: [] },
       linkedMarkdown: '同步正文',
     }
     const state: StudioState = {
       ...base,
       platform: 'toutiao',
+      bodyPatches: { toutiao: patch },
+      liveLink: link({ error: '搜狐号本次未同步，仍保留上一版。', unsynced: ['toutiao'] }),
+    }
+    expect(selectTemplateBlockReason(state)).toContain('还没同步')
+    expect(selectCopyBlockReason(state)).toContain('重新同步')
+    expect(selectPatchBlockReason(state)).toBeNull()
+  })
+
+  it('源稿更新后保留联动并标记待同步，重新排版后清除旧稿补丁并提示', () => {
+    const base = typedState()
+    const patch = bodyPatchFixture()
+    const linked: StudioState = { ...base, sourceLocked: false, bodyPatches: { toutiao: patch }, liveLink: link() }
+    const changed = studioReducer(linked, { type: 'source/changed', markdown: '# 新稿\n\n新正文。' })
+    expect(changed.liveLink).toMatchObject({ source: 'wechat', targets: ['toutiao'], stale: true })
+    expect(selectTemplateBlockReason(changed)).toContain('重新排版')
+    expect(selectPatchBlockReason(changed)).toContain('可编辑')
+
+    const started = studioReducer(changed, { type: 'typeset/started' })
+    expect(started.liveLink).toEqual(changed.liveLink)
+    const next = studioReducer(started, { type: 'typeset/succeeded', report: okReport() })
+    expect(next.bodyPatches).toEqual({})
+    expect(next.notice?.message).toContain('右侧改动已清除')
+    expect(next.liveLink).toMatchObject({ source: 'wechat', targets: ['toutiao'] })
+  })
+
+  it('同一版源稿重排保留右侧补丁', () => {
+    const base = typedState()
+    const patch = bodyPatchFixture()
+    const linked: StudioState = { ...base, bodyPatches: { toutiao: patch }, liveLink: link() }
+    const next = studioReducer(
+      studioReducer(linked, { type: 'typeset/started' }),
+      { type: 'typeset/succeeded', report: okReport() },
+    )
+    expect(next.bodyPatches.toutiao).toEqual(patch)
+  })
+
+  it('template/applied 携带 bodyPatch 时同时更新同步正文与基准稿并保留 liveLink', () => {
+    const base = typedState()
+    if (!base.report) throw new Error('测试需要先排版')
+    const syncedPatch = bodyPatchFixture()
+    const state: StudioState = {
+      ...base,
+      platform: 'toutiao',
       bodyPatches: { toutiao: syncedPatch },
-      liveLink: { source: 'wechat', targets: ['toutiao'], error: null },
+      liveLink: link(),
     }
     const styledBase = makeDocument('toutiao', { html: '<section style="color:#141414"><p>正文段落</p></section>' })
 

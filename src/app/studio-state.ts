@@ -89,6 +89,21 @@ export interface LiveLink {
   readonly source: PlatformId
   readonly targets: readonly PlatformId[]
   readonly error: string | null
+  /** 源稿或排版基线已变，重新排版后才能继续同步。 */
+  readonly stale: boolean
+  /** 已知落后于来源、仍保留上一版成稿的目标平台。 */
+  readonly unsynced: readonly PlatformId[]
+  readonly followTemplate?: true
+  readonly pending?: Readonly<Partial<Record<PlatformId, {
+    readonly reason: string
+    readonly preview?: Pick<RenderedDocument, 'html' | 'plainText' | 'warnings'>
+  }>>>
+}
+
+/** 一次性的操作反馈，例如联动自动停止或重排清除了旧补丁。 */
+export interface StudioNotice {
+  readonly message: string
+  readonly nonce: number
 }
 
 export interface StudioState {
@@ -115,6 +130,7 @@ export interface StudioState {
   readonly bodyPatches: Readonly<Partial<Record<PlatformId, BodyPatch>>>
   readonly boundAssets: Readonly<Record<string, string>>
   readonly liveLink: LiveLink | null
+  readonly notice: StudioNotice | null
   readonly publishProgress: PublishProgress
 }
 
@@ -172,6 +188,7 @@ export type StudioEvent =
   | { readonly type: 'assets/failed'; readonly message: string }
   | { readonly type: 'import/notice-cleared' }
   | { readonly type: 'assets/notice-cleared' }
+  | { readonly type: 'notice/dismissed' }
 
 export interface StudioInit {
   readonly markdown?: string
@@ -200,13 +217,21 @@ export function createInitialState(init: StudioInit): StudioState {
     bodyPatches: {},
     boundAssets: {},
     liveLink: null,
+    notice: null,
     publishProgress: {},
   }
 }
 
 /** 左侧原稿输入及其配图是排版输入，右侧排版结果的编辑不走这里。 */
 function withSourceChange(state: StudioState, patch: Partial<StudioState>): StudioState {
-  return { ...state, ...patch, revision: state.revision + 1, liveLink: null, manualCopy: null, copyNotice: null }
+  return {
+    ...state,
+    ...patch,
+    revision: state.revision + 1,
+    liveLink: state.liveLink ? { ...state.liveLink, stale: true } : null,
+    manualCopy: null,
+    copyNotice: null,
+  }
 }
 
 export function studioReducer(state: StudioState, event: StudioEvent): StudioState {
@@ -286,7 +311,6 @@ export function studioReducer(state: StudioState, event: StudioEvent): StudioSta
       if (state.platform !== platform || report !== event.baselineReport || state.revision !== event.revision ||
         selectActiveTemplate(state) === event.template || state.typesetFailure || selectCopyBlockReason(state) !== null ||
         event.document.platform !== platform || !selectPlatformResult(state, platform)?.outcome.ok ||
-        selectTemplateEditConflict(state) ||
         (state.bodyPatches[platform] !== undefined && event.bodyPatch === undefined)) return state
       const bodyPatches = event.bodyPatch
         ? { ...state.bodyPatches, [platform]: event.bodyPatch }
@@ -310,7 +334,6 @@ export function studioReducer(state: StudioState, event: StudioEvent): StudioSta
         ...state,
         typesetting: true,
         pendingRevision: state.revision,
-        liveLink: null,
         typesetFailure: null,
         copyNotice: null,
         manualCopy: null,
@@ -331,9 +354,20 @@ export function studioReducer(state: StudioState, event: StudioEvent): StudioSta
       // and loss warnings, but fail their copy/edit gate against the new report.
       const retainedDocuments: Partial<Record<PlatformId, RenderedDocument>> = {}
       const typesetBaselines = { ...state.typesetBaselines }
+      const bodyPatches = { ...state.bodyPatches }
+      const titleOverrides = { ...state.titleOverrides }
+      let cleared = false
       for (const { platform, outcome } of report.results) {
         if (outcome.ok) {
+          const previous = state.typesetBaselines[platform]
           typesetBaselines[platform] = { revision: state.revision, markdown: state.markdown }
+          // Pairing changes also increment the revision. Only a different manuscript
+          // invalidates edits, whose baseline can still reference the previous image.
+          if (previous?.markdown === state.markdown) continue
+          if (bodyPatches[platform] === undefined && titleOverrides[platform] === undefined) continue
+          delete bodyPatches[platform]
+          delete titleOverrides[platform]
+          cleared = true
         } else {
           const previous = selectBaseDocument(state, platform)
           if (previous) retainedDocuments[platform] = previous
@@ -347,6 +381,11 @@ export function studioReducer(state: StudioState, event: StudioEvent): StudioSta
         sourceLocked: state.sourceLocked || report.results.some(({ outcome }) => outcome.ok),
         retainedDocuments,
         typesetBaselines,
+        bodyPatches,
+        titleOverrides,
+        notice: cleared
+          ? { message: '原稿已重新排版，之前的右侧改动已清除。', nonce: (state.notice?.nonce ?? 0) + 1 }
+          : state.notice,
         generation: state.generation + 1,
         manualCopy: null,
         copyNotice: null,
@@ -394,6 +433,9 @@ export function studioReducer(state: StudioState, event: StudioEvent): StudioSta
     }
     case 'copy/manual-dismissed': {
       return { ...state, manualCopy: null }
+    }
+    case 'notice/dismissed': {
+      return state.notice === null ? state : { ...state, notice: null }
     }
     case 'import/succeeded': {
       if (event.markdown.trim() === '') {
@@ -477,11 +519,13 @@ export function studioReducer(state: StudioState, event: StudioEvent): StudioSta
   }
 }
 
-export function selectActiveTemplate(state: StudioState): WechatTemplateId {
-  return state.platformTemplates[state.platform] ?? DEFAULT_WECHAT_TEMPLATE_ID
+export function selectActiveTemplate(state: StudioState, platform = state.platform): WechatTemplateId {
+  return state.platformTemplates[platform] ?? DEFAULT_WECHAT_TEMPLATE_ID
 }
 
 export function hasPlatformEdits(state: StudioState): boolean {
+  // The synchronized copy is the target's draft while it follows the source.
+  if (state.liveLink?.targets.includes(state.platform)) return false
   return state.bodyPatches[state.platform] !== undefined || state.titleOverrides[state.platform] !== undefined
 }
 
@@ -491,18 +535,27 @@ export function isSyncedBodyPatch(
   return patch !== undefined && patch.linkedMarkdown !== undefined && patch.html === patch.baseline.html
 }
 
-export function selectTemplateEditConflict(state: StudioState): string | null {
+/** 换版前的软提示：手改会被重排，但仍允许先试排确认。 */
+export function selectTemplateEditWarning(state: StudioState): string | null {
   const patch = state.bodyPatches[state.platform]
-  if (!patch || isSyncedBodyPatch(patch)) {
-    return null
-  }
-  if (state.liveLink?.source === state.platform) {
-    return state.liveLink.error !== null
-      ? '当前联动来源包含无法无损转换的改动，暂不能换版；请先修复或撤销该改动后再试。'
-      : null
+  if (!patch) return null
+  if (isSyncedBodyPatch(patch)) return null
+  if (state.liveLink?.source === state.platform && state.liveLink.error !== null) {
+    return '当前联动还有未同步的改动；换版会按新模板重排右侧正文。'
   }
   if (patch.linkedSource) return null
-  return '当前成稿有手动正文改动。为保留文字和样式，暂不能换版；如需换版，可先另存成稿，再撤销当前平台的改动。'
+  return '当前成稿有手动正文改动或调整过的格式；换版会按新模板重排，手调字号、颜色等格式会改用模板样式。'
+}
+
+/** 换版的硬门槛：只有还没有可靠成稿时才禁用选择器。 */
+export function selectTemplateBlockReason(state: StudioState): string | null {
+  if (state.typesetFailure) return '上次排版失败，先重新排版再换版。'
+  if (isStale(state)) return '源稿已更新，重新排版后再换版。'
+  if (state.liveLink?.unsynced.includes(state.platform)) return '这个平台还没同步到最新正文，先重新同步再换版。'
+  if (state.liveLink?.followTemplate && state.liveLink.targets.includes(state.platform)) {
+    return '当前平台正在跟随来源模板。可在「实时联动」关闭模板跟随后单独换版。'
+  }
+  return null
 }
 
 /** 空稿判定与「是否已排版」无关，只看源稿本身。 */
@@ -543,7 +596,7 @@ export function selectPlatformResult(
  * 复制前的统一闸门：任何不允许复制的情况都给出「为什么 + 下一步」，
  * 界面据此禁用按钮并把原因写在按钮旁边。
  */
-export function selectCopyBlockReason(state: StudioState): string | null {
+export function selectCopyBlockReason(state: StudioState, kind: CopyKind = 'body'): string | null {
   if (!state.report && isEmptyDraft(state)) {
     return '源稿还是空的：粘贴 Markdown 或导入 .md 文件后才可复制。'
   }
@@ -564,12 +617,19 @@ export function selectCopyBlockReason(state: StudioState): string | null {
   if (isStale(state)) {
     return '源稿配图已更新 · 重新排版后可复制。当前显示的是上一版成稿。'
   }
+  if (kind === 'body' && state.liveLink?.unsynced.includes(state.platform)) {
+    return '这个平台还没同步到最新正文，请先重新同步再复制。'
+  }
   return null
 }
 
 export function selectPatchBlockReason(state: StudioState): string | null {
   if (state.typesetFailure) return '上次排版失败，请重新排版后编辑。'
-  return selectCopyBlockReason(state)
+  if (isStale(state)) return '源稿已更新 · 重新排版后可编辑。当前显示的是上一版成稿。'
+  if (state.liveLink?.pending?.[state.platform]?.preview) return '当前是待同步预览。请先完成同步，或停止跟随后编辑上一份完整成稿。'
+  const reason = selectCopyBlockReason(state)
+  // 待同步的目标仍允许手动改写，改写后会自动停止跟随。
+  return reason !== null && state.liveLink?.unsynced.includes(state.platform) ? null : reason
 }
 
 /** 新一轮只部分成功时，失败平台可看旧稿，但不允许复制或编辑。 */
@@ -594,6 +654,13 @@ function selectDocument(state: StudioState, platform: PlatformId): RenderedDocum
 
 export function selectActiveDocument(state: StudioState): RenderedDocument | null {
   return selectDocument(state, state.platform)
+}
+
+export function selectPreviewDocument(state: StudioState): RenderedDocument | null {
+  const document = selectActiveDocument(state)
+  const link = state.liveLink
+  const preview = link && !link.stale ? link.pending?.[state.platform]?.preview : undefined
+  return document && preview ? { ...document, ...preview } : document
 }
 
 /** Compare the applied documents after live-link propagation, not the template trial. */

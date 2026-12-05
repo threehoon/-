@@ -16,18 +16,25 @@ interface WechatTemplatePickerProps {
   readonly trying?: WechatTemplateId
   readonly triggerRef?: RefObject<HTMLButtonElement | null>
   readonly blocked: string | null
+  readonly warning?: string | null
   readonly onSelect: (template: WechatTemplateId) => string | null
 }
 
-export function WechatTemplatePicker({ platform, selected, trying, triggerRef, blocked, onSelect }: WechatTemplatePickerProps) {
+export function WechatTemplatePicker({ platform, selected, trying, triggerRef, blocked, warning, onSelect }: WechatTemplatePickerProps) {
   const templates = useMemo(() => WECHAT_TEMPLATES.map(({ id, category, name, description }) => {
-    const outcome = platform.render(sample, { titleOverride: null, template: id, assets: { resolve: () => ({ kind: 'missing' }) } })
+    let previewHtml = ''
+    try {
+      const outcome = platform.render(sample, { titleOverride: null, template: id, assets: { resolve: () => ({ kind: 'missing' }) } })
+      if (outcome.ok) previewHtml = stripArticleSourceMarkers(outcome.document.html)
+    } catch {
+      // A template sample can be unavailable even when other platform drafts still work.
+    }
     return {
       id,
       category,
       name,
       description,
-      preview: { __html: outcome.ok ? stripArticleSourceMarkers(outcome.document.html) : '' },
+      preview: { __html: previewHtml },
     }
   }), [platform])
 
@@ -113,6 +120,7 @@ export function WechatTemplatePicker({ platform, selected, trying, triggerRef, b
           ))}
         </div>
         {blocked ? <p className="wechat-templates__notice" role="status">{blocked}</p> : null}
+        {!blocked && warning ? <p className="wechat-templates__notice" data-tone="warning" role="status">{warning}</p> : null}
         {error ? <p className="wechat-templates__notice" data-tone="error" role="alert">{error}</p> : null}
         <div className="wechat-templates__body">
           {visibleGroups.map((group) => (

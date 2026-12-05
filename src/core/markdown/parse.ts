@@ -7,6 +7,7 @@ import type { Root } from 'mdast'
 import type { DocumentStats, ParsedDocument } from '../types'
 import { extractTitle, findLeadingTitleIndex, removeBlockAt } from './title'
 import { applyInlineFormats } from './inline-format'
+import { restorePortableTableCode } from './portable-table-code'
 
 /**
  * Markdown 解析：YAML frontmatter + mdast 语法树 + 标题候选 + 统计。
@@ -97,6 +98,7 @@ export function parseDocument(markdown: string, bodyOnly = false): ParsedDocumen
 
   const { data, body } = bodyOnly ? { data: null, body: markdown } : readFrontmatter(markdown.replace(/^\uFEFF/, ''))
   const root = processor.parse(body)
+  if (bodyOnly && body.includes('<uma-table-code ')) restorePortableTableCode(root)
   applyInlineFormats(root, body)
   const title = bodyOnly ? { value: null, from: 'none' as const } : extractTitle(root, data)
   const leadingTitleIndex = findLeadingTitleIndex(root, title)

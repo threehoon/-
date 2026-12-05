@@ -40,7 +40,7 @@ export function normalizeDraftName(value: string | null | undefined): string {
 
 const SAVED_FIELDS = [
   'markdown', 'sourceLocked', 'platform', 'revision', 'report', 'platformTemplates',
-  'typesetBaselines', 'retainedDocuments', 'titleOverrides', 'bodyPatches', 'boundAssets',
+  'typesetBaselines', 'retainedDocuments', 'titleOverrides', 'bodyPatches', 'boundAssets', 'liveLink',
 ] as const satisfies readonly (keyof StudioState)[]
 
 type DraftState = Pick<StudioState, typeof SAVED_FIELDS[number]>
@@ -66,7 +66,7 @@ export function draftDirty(saved: StudioState, current: StudioState): boolean {
 }
 
 function mapDraftImages(state: DraftState, mapUrl: (url: string) => string, portable = false): DraftState {
-  const { report } = state
+  const { report, liveLink } = state
   const mapHtml = (html: string) => {
     if (!portable) return html.replace(/(<img\b[^>]*?\ssrc=")(blob:[^"]+)(")/gi,
       (_, before: string, url: string, after: string) => `${before}${mapUrl(url)}${after}`)
@@ -88,6 +88,8 @@ function mapDraftImages(state: DraftState, mapUrl: (url: string) => string, port
     bodyPatches: Object.fromEntries(Object.entries(state.bodyPatches).map(([id, patch]) => [id,
       { ...mapDocument(patch), baseline: mapDocument(patch.baseline) },
     ])),
+    liveLink: liveLink?.pending ? { ...liveLink, pending: Object.fromEntries(Object.entries(liveLink.pending)
+      .map(([id, issue]) => [id, issue.preview ? { ...issue, preview: mapDocument(issue.preview) } : issue])) } : liveLink,
   }
 }
 
@@ -96,7 +98,7 @@ function draftFields(state: DraftState): DraftState {
     markdown: state.markdown, sourceLocked: state.sourceLocked, platform: state.platform, revision: state.revision,
     report: state.report, platformTemplates: state.platformTemplates, typesetBaselines: state.typesetBaselines,
     retainedDocuments: state.retainedDocuments, titleOverrides: state.titleOverrides, bodyPatches: state.bodyPatches,
-    boundAssets: state.boundAssets,
+    boundAssets: state.boundAssets, liveLink: state.liveLink,
   }
 }
 
@@ -167,6 +169,22 @@ function readPublishProgress(value: unknown): PublishProgress {
     platform(id) && (status === 'pending' || status === 'sent' || status === 'changed'))) : {}
 }
 
+function liveLinkValue(value: unknown, html: (value: unknown) => boolean): boolean {
+  if (!record(value) || !platform(value.source)) return false
+  const targets = value.targets
+  if (!Array.isArray(targets) || targets.length === 0) return false
+  if (!targets.every((id) => platform(id) && id !== value.source)) return false
+  if (new Set(targets).size !== targets.length) return false
+  if (!(value.error === null || text(value.error)) || (value.stale !== undefined && typeof value.stale !== 'boolean') ||
+    (value.followTemplate !== undefined && value.followTemplate !== true)) return false
+  const unsynced = value.unsynced ?? []
+  return Array.isArray(unsynced) &&
+    unsynced.every((id) => platform(id) && targets.includes(id) && id !== value.source) &&
+    (value.pending === undefined || platformRecord(value.pending, (issue, id) => unsynced.includes(id) &&
+      record(issue) && text(issue.reason) && (issue.preview === undefined || record(issue.preview) &&
+        html(issue.preview.html) && text(issue.preview.plainText) && warnings(issue.preview.warnings))))
+}
+
 export function isSnapshot(value: unknown, portable = false, inlineImages?: Set<string>): value is DraftSnapshot {
   if (!record(value) || value.version !== VERSION || !record(value.state) || !(value.images instanceof Map)) return false
   const { state, images } = value
@@ -187,6 +205,7 @@ export function isSnapshot(value: unknown, portable = false, inlineImages?: Set<
       (value.linkedSource === undefined || value.linkedSource === true)) &&
     platformRecord(state.typesetBaselines, (value) => record(value) && number(value.revision) && text(value.markdown)) &&
     platformRecord(state.retainedDocuments, rendered) && record(state.boundAssets) &&
+    (state.liveLink === undefined || state.liveLink === null || liveLinkValue(state.liveLink, html)) &&
     Object.values(state.boundAssets).every((url) => text(url) && images.has(url)) &&
     (report === null || (record(report) && nullableText(report.title) && nullableText(report.parseError) &&
       (report.typesetAt === null || number(report.typesetAt)) && stats(report.stats) && number(report.durationMs) &&
@@ -213,7 +232,8 @@ export class DraftActionCancelled extends Error {
 export function restoreDraft(snapshot: DraftSnapshot, initial: StudioState, ownedImages: Map<string, Blob>, portable = false): StudioState {
   const urls = new Map<string, string>()
   try {
-    const state = mapDraftImages(draftFields(snapshot.state), (oldUrl) => {
+    const fields = draftFields(snapshot.state)
+    const state = mapDraftImages(portable ? { ...fields, liveLink: null } : fields, (oldUrl) => {
       const existing = urls.get(oldUrl)
       if (existing) return existing
       const image = snapshot.images.get(oldUrl)
@@ -223,7 +243,9 @@ export function restoreDraft(snapshot: DraftSnapshot, initial: StudioState, owne
       ownedImages.set(url, image)
       return url
     }, portable)
-    return { ...initial, ...state, publishProgress: portable ? {} : readPublishProgress(snapshot.publishProgress), generation: state.report ? 1 : 0 }
+    const liveLink = state.liveLink ? { ...state.liveLink, stale: state.liveLink.stale ?? false,
+      unsynced: state.liveLink.unsynced ?? [] } : null
+    return { ...initial, ...state, liveLink, publishProgress: portable ? {} : readPublishProgress(snapshot.publishProgress), generation: state.report ? 1 : 0 }
   } catch (error) {
     for (const url of urls.values()) {
       URL.revokeObjectURL(url)

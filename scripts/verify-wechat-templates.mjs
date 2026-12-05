@@ -31,6 +31,7 @@ try {
   const errors = []
   page.on('pageerror', (error) => errors.push(error.message))
   const button = (name) => page.getByRole('button', { name, exact: true })
+  const copiedBody = () => page.getByRole('status').filter({ hasText: '正文已复制' }).first().waitFor()
   const picker = page.getByRole('button', { name: /^排版模板：/ })
   // 手动保存：草稿只在保存后跨刷新保留；第一次保存先命名，直接沿用预填名。
   const saveDraft = async () => {
@@ -97,6 +98,7 @@ try {
     } finally {
       page.off('dialog', rejectUnexpected)
     }
+    await copiedBody()
     const clipboard = await page.evaluate(async () => {
       const [item] = await navigator.clipboard.read()
       const html = await (await item.getType('text/html')).text()
@@ -198,6 +200,7 @@ try {
     assert(await button('复制正文').isEnabled())
     if (name === '腾讯') {
       await button('复制正文').click()
+      await copiedBody()
       const copied = await page.evaluate(async () => {
         const [item] = await navigator.clipboard.read()
         return (await item.getType('text/html')).text()
@@ -214,6 +217,7 @@ try {
   await apply('观点蓝调')
   await tab('腾讯').click()
   await button('复制正文').click()
+  await copiedBody()
   const tencentHtml = await page.evaluate(async () => {
     const [item] = await navigator.clipboard.read()
     return (await item.getType('text/html')).text()
@@ -274,7 +278,8 @@ try {
   await button('完成编辑').click()
   assert.equal(await source.inputValue(), markdown)
   await picker.click()
-  assert(await choice('暖纸手记').isDisabled())
+  await gallery.getByText('当前成稿有手动正文改动或调整过的格式', { exact: false }).waitFor()
+  assert(!(await choice('暖纸手记').isDisabled()), '手改正文后仍可试排换版')
   await page.keyboard.press('Escape')
   assert.match(await article.textContent(), /下次再来/)
   assert.equal(await article.locator('img').getAttribute('src'), imgSrc)
@@ -285,8 +290,8 @@ try {
   assert.equal(await picker.getAttribute('aria-label'), '排版模板：暖纸手记')
   await button('专注编辑').click()
   await picker.click()
-  await gallery.getByText('当前成稿有手动正文改动。', { exact: false }).waitFor()
-  assert(await choice('杂志长文').isDisabled())
+  await gallery.getByText('当前成稿有手动正文改动或调整过的格式', { exact: false }).waitFor()
+  assert(!(await choice('杂志长文').isDisabled()), '专注模式手改后仍可试排换版')
   await page.keyboard.press('Escape')
   await gallery.waitFor({ state: 'hidden' })
   assert.match(await article.textContent(), /下次再来/)
@@ -359,8 +364,8 @@ try {
   await page.evaluate(() => window.qaFinishTemplateImage())
   await article.getByAltText('template-guard').waitFor()
   await picker.click()
-  await gallery.getByText('当前成稿有手动正文改动。', { exact: false }).waitFor()
-  assert(await choice('杂志长文').isDisabled())
+  await gallery.getByText('当前成稿有手动正文改动或调整过的格式', { exact: false }).waitFor()
+  assert(!(await choice('杂志长文').isDisabled()), '插图手改后仍可试排换版')
   // Chrome uses <b> alongside Markdown's <strong> when the editor formats adjacent text.
   await resetWorkbench(page)
   await source.fill('# 相邻格式回归\n\n**已加粗**相邻文字余下。')
